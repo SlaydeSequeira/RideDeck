@@ -1,0 +1,6 @@
+<resources>
+    <!-- Window chrome only; all UI is drawn by Compose (see ui/Theme.kt). -->
+    <style name="Theme.MyApplication" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+    </style>
+</resources>

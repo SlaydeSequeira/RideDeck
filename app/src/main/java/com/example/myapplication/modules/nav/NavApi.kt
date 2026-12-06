@@ -1,0 +1,385 @@
+package com.example.myapplication.modules.nav
+
+import com.example.myapplication.core.GeoPoint
+import com.example.myapplication.core.UnitSystem
+import com.example.myapplication.core.Vehicle
+import com.example.myapplication.core.angleDifference
+import com.example.myapplication.core.bearingDegrees
+import com.example.myapplication.core.decodePolyline
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.net.URLEncoder
+import java.net.UnknownHostException
+import java.util.Locale
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/** A route could not be had. [message] is already written for the rider. */
+internal class RoutingFailure(message: String) : Exception(message)
+
+/**
+ * The two public web services navigation relies on, neither of which needs an
+ * account or a key:
+ *  - Valhalla, run by the German OpenStreetMap association, works out routes;
+ *  - Photon, run by komoot, turns typed text into places.
+ * Both get only what the request itself needs: two positions for a route, the
+ * typed text and a rough area for a search.
+ */
+internal object NavApi {
+
+    private const val ROUTE_URL = "https://valhalla1.openstreetmap.de/route"
+    private const val SEARCH_URL = "https://photon.komoot.io/api/"
+    private const val REVERSE_URL = "https://photon.komoot.io/reverse"
+    private const val USER_AGENT = "RideDeck/1.0 (Android)"
+    private const val CONNECT_TIMEOUT_MS = 10_000
+    private const val READ_TIMEOUT_MS = 15_000
+
+    private const val NO_ROUTE = "No route between these places."
+
+    // Valhalla's numbering of instruction types.
+    private const val TYPE_ROUNDABOUT_ENTER = 26
+    private const val TYPE_ROUNDABOUT_EXIT = 27
+
+    /**
+     * Two decimal numbers, e.g. "52.5163, 13.3777": a position typed in by hand.
+     * The decimal points are required so that "12 34" stays an ordinary search.
+     */
+    private val COORDINATES = Regex("""^\s*(-?\d{1,2}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)\s*$""")
+
+    private val worker = Dispatchers.IO.asExecutor()
+
+    /**
+     * Asks for a route from [from] to [to]. [headingDeg] is the direction the
+     * rider is moving in, when known, so the route doesn't begin with a U-turn.
+     *
+     * @throws RoutingFailure when there is no route to show, with a message for the rider.
+     *   Those messages are kept short: they have to fit two lines of a small tile.
+     */
+    suspend fun route(from: GeoPoint, headingDeg: Float?, to: GeoPoint, vehicle: Vehicle, units: UnitSystem): Route {
+        val start = JSONObject().put("lat", from.lat).put("lon", from.lon)
+        if (headingDeg != null && headingDeg.isFinite()) {
+            start.put("heading", ((headingDeg.roundToInt() % 360) + 360) % 360).put("heading_tolerance", 60)
+        }
+        val request = JSONObject()
+            .put("locations", JSONArray().put(start).put(JSONObject().put("lat", to.lat).put("lon", to.lon)))
+            .put(
+                "costing",
+                when (vehicle) {
+                    Vehicle.MOTORCYCLE -> "motorcycle"
+                    Vehicle.BICYCLE -> "bicycle"
+                    Vehicle.CAR -> "auto"
+                },
+            )
+            // Also decides whether the spoken instructions talk in kilometres or miles.
+            .put("units", if (units == UnitSystem.METRIC) "kilometers" else "miles")
+            .put("language", "en-US")
+
+        val answer = try {
+            http(ROUTE_URL, request.toString())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: UnknownHostException) {
+            throw RoutingFailure("No internet connection.")
+        } catch (_: SocketTimeoutException) {
+            throw RoutingFailure("The routing service didn't answer.")
+        } catch (_: Exception) {
+            throw RoutingFailure("Can't reach the routing service.")
+        }
+        if (answer.code !in 200..299) throw RoutingFailure(describeRefusal(answer))
+        return try {
+            // A long route is a big answer: read it off the main thread.
+            withContext(Dispatchers.Default) { parseRoute(answer.body) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RoutingFailure) {
+            throw e
+        } catch (_: Exception) {
+            throw RoutingFailure("The routing service gave a garbled answer.")
+        }
+    }
+
+    /**
+     * Looks up places matching [query]. [near] makes nearby matches come first;
+     * only a rounded version of it (about a kilometre) leaves the phone.
+     *
+     * @throws IOException when the search service can't be reached or refuses.
+     */
+    suspend fun search(query: String, near: GeoPoint?): List<Place> {
+        typedCoordinates(query)?.let { return listOf(it) }
+        val url = buildString {
+            append(SEARCH_URL).append("?q=").append(URLEncoder.encode(query, "UTF-8")).append("&limit=8&lang=en")
+            if (near != null) {
+                append("&lat=").append(String.format(Locale.US, "%.2f", near.lat))
+                append("&lon=").append(String.format(Locale.US, "%.2f", near.lon))
+            }
+        }
+        val answer = http(url, null)
+        if (answer.code !in 200..299) throw SearchRefused(answer.code)
+        return try {
+            parsePlaces(answer.body)
+        } catch (e: Exception) {
+            throw IOException("Place search sent an unreadable answer", e)
+        }
+    }
+
+    /**
+     * Fuel stations within about [radiusKm] of [near], from OpenStreetMap
+     * through Photon. Only a rounded position (about a kilometre) leaves the
+     * phone; the caller sorts them by the real distance.
+     *
+     * @throws IOException when the search service can't be reached or refuses.
+     */
+    suspend fun nearbyFuel(near: GeoPoint, radiusKm: Int = 10): List<Place> {
+        val url = String.format(
+            Locale.US,
+            "%s?lat=%.2f&lon=%.2f&radius=%d&limit=15&lang=en&osm_tag=amenity:fuel",
+            REVERSE_URL,
+            near.lat,
+            near.lon,
+            radiusKm,
+        )
+        val answer = http(url, null)
+        if (answer.code !in 200..299) throw SearchRefused(answer.code)
+        return try {
+            parsePlaces(answer.body)
+        } catch (e: Exception) {
+            throw IOException("Place search sent an unreadable answer", e)
+        }
+    }
+
+    private fun typedCoordinates(query: String): Place? {
+        val match = COORDINATES.matchEntire(query) ?: return null
+        val lat = match.groupValues[1].toDoubleOrNull() ?: return null
+        val lon = match.groupValues[2].toDoubleOrNull() ?: return null
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+        return Place("Map position", String.format(Locale.US, "%.5f, %.5f", lat, lon), GeoPoint(lat, lon))
+    }
+
+    private fun describeRefusal(answer: HttpAnswer): String {
+        val errorCode = runCatching { JSONObject(answer.body).optInt("error_code", 0) }.getOrDefault(0)
+        return when {
+            errorCode == 154 -> "That is too far for the routing service."
+            errorCode == 171 -> "There is no road near that spot."
+            errorCode == 170 || errorCode == 442 -> NO_ROUTE
+            answer.code == 429 || answer.code >= 500 -> "The routing service is busy."
+            else -> "Couldn't work out a route."
+        }
+    }
+
+    // ---------------------------------------------------------------- Valhalla
+
+    private class RawStep(val json: JSONObject, val shapeOffset: Int)
+
+    private fun parseRoute(body: String): Route {
+        val legs = JSONObject(body).getJSONObject("trip").getJSONArray("legs")
+        val points = ArrayList<GeoPoint>()
+        val steps = ArrayList<RawStep>()
+        for (l in 0 until legs.length()) {
+            val leg = legs.getJSONObject(l)
+            val shape = decodePolyline(leg.getString("shape"), precision = 6)
+            if (shape.isEmpty()) continue
+            // Each leg starts where the one before ended, so drop the repeated point.
+            val offset = if (points.isEmpty()) 0 else points.size - 1
+            points += if (points.isEmpty()) shape else shape.subList(1, shape.size)
+            val legSteps = leg.optJSONArray("maneuvers") ?: continue
+            for (m in 0 until legSteps.length()) steps += RawStep(legSteps.getJSONObject(m), offset)
+        }
+        if (points.size < 2 || steps.isEmpty()) throw RoutingFailure(NO_ROUTE)
+
+        val lastPoint = points.lastIndex
+        fun RawStep.beginIndex() = (json.optInt("begin_shape_index", 0) + shapeOffset).coerceIn(0, lastPoint)
+
+        val maneuvers = ArrayList<Maneuver>(steps.size)
+        for ((i, step) in steps.withIndex()) {
+            val json = step.json
+            val type = json.optInt("type", 0)
+            val instruction = json.text("instruction") ?: "Continue"
+
+            var exit: Int? = null
+            var exitAngle = 0f
+            var clockwise = false
+            var exitStreet: String? = null
+            if (type == TYPE_ROUNDABOUT_ENTER || type == TYPE_ROUNDABOUT_EXIT) {
+                // A roundabout comes as two steps, "enter" then "exit". Both get the
+                // same picture, so it stays put while the rider is going round.
+                val enter = if (type == TYPE_ROUNDABOUT_ENTER) step
+                else steps.getOrNull(i - 1)?.takeIf { it.json.optInt("type") == TYPE_ROUNDABOUT_ENTER }
+                val leave = if (type == TYPE_ROUNDABOUT_EXIT) step
+                else steps.getOrNull(i + 1)?.takeIf { it.json.optInt("type") == TYPE_ROUNDABOUT_EXIT }
+                exit = enter?.json?.optInt("roundabout_exit_count", 0)?.takeIf { it > 0 }
+                // What matters on a roundabout is the road you leave by, not the roundabout's own name.
+                exitStreet = leave?.json?.firstText("street_names")
+                val wayIn = enter?.json?.bearing("bearing_before")
+                val wayOut = leave?.json?.bearing("bearing_after") ?: enter?.json?.bearing("bearing_after")
+                if (wayIn != null && wayOut != null) exitAngle = angleDifference(wayIn, wayOut).toFloat()
+                clockwise = roundaboutIsClockwise(
+                    enter = enter?.json,
+                    points = points,
+                    from = enter?.beginIndex() ?: step.beginIndex(),
+                    to = leave?.beginIndex() ?: step.beginIndex(),
+                )
+            }
+
+            maneuvers += Maneuver(
+                index = i,
+                kind = turnKind(type),
+                instruction = instruction,
+                street = exitStreet ?: json.firstText("begin_street_names") ?: json.firstText("street_names"),
+                spokenEarly = json.text("verbal_transition_alert_instruction"),
+                spokenNow = json.text("verbal_pre_transition_instruction"),
+                spokenAfter = json.text("verbal_post_transition_instruction"),
+                beginIndex = step.beginIndex(),
+                seconds = json.optDouble("time", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                roundaboutExit = exit,
+                exitAngle = exitAngle,
+                clockwise = clockwise,
+            )
+        }
+        return Route(points, maneuvers)
+    }
+
+    /**
+     * Which way traffic circles. Where people drive on the right you swing
+     * right to join a roundabout and go round anticlockwise; where they drive
+     * on the left it is the mirror image. If the way in is too straight to
+     * tell, the bend of the ring itself decides.
+     */
+    private fun roundaboutIsClockwise(enter: JSONObject?, points: List<GeoPoint>, from: Int, to: Int): Boolean {
+        val before = enter?.bearing("bearing_before")
+        val after = enter?.bearing("bearing_after")
+        if (before != null && after != null) {
+            val swing = angleDifference(before, after)
+            if (abs(swing) >= 8.0) return swing < 0
+        }
+        if (to - from < 2) return false
+        var total = 0.0
+        var previous: Double? = null
+        for (i in from until to) {
+            if (points[i] == points[i + 1]) continue
+            val bearing = bearingDegrees(points[i], points[i + 1])
+            if (previous != null) total += angleDifference(previous, bearing)
+            previous = bearing
+        }
+        return total > 20.0
+    }
+
+    private fun turnKind(type: Int): TurnKind = when (type) {
+        4, 5, 6 -> TurnKind.DESTINATION
+        9, 18, 20 -> TurnKind.SLIGHT_RIGHT // slight right, ramp right, exit right
+        10 -> TurnKind.RIGHT
+        11 -> TurnKind.SHARP_RIGHT
+        12 -> TurnKind.UTURN_RIGHT
+        13 -> TurnKind.UTURN_LEFT
+        14 -> TurnKind.SHARP_LEFT
+        15 -> TurnKind.LEFT
+        16, 19, 21 -> TurnKind.SLIGHT_LEFT // slight left, ramp left, exit left
+        23 -> TurnKind.KEEP_RIGHT
+        24 -> TurnKind.KEEP_LEFT
+        25, 38 -> TurnKind.MERGE_LEFT
+        37 -> TurnKind.MERGE_RIGHT
+        TYPE_ROUNDABOUT_ENTER, TYPE_ROUNDABOUT_EXIT -> TurnKind.ROUNDABOUT
+        else -> TurnKind.STRAIGHT // start, continue, "becomes", stay straight, ferries
+    }
+
+    // ------------------------------------------------------------------ Photon
+
+    private fun parsePlaces(body: String): List<Place> {
+        val features = JSONObject(body).optJSONArray("features") ?: return emptyList()
+        val places = ArrayList<Place>()
+        for (i in 0 until features.length()) {
+            val feature = features.optJSONObject(i) ?: continue
+            val coordinates = feature.optJSONObject("geometry")?.optJSONArray("coordinates") ?: continue
+            val lon = coordinates.optDouble(0)
+            val lat = coordinates.optDouble(1)
+            if (lat.isNaN() || lon.isNaN() || lat !in -90.0..90.0 || lon !in -180.0..180.0) continue
+            val properties = feature.optJSONObject("properties") ?: continue
+
+            val street = listOfNotNull(properties.text("street"), properties.text("housenumber"))
+                .joinToString(" ").takeIf { it.isNotEmpty() }
+            val town = properties.text("city") ?: properties.text("town") ?: properties.text("village")
+                ?: properties.text("county")
+            val name = properties.text("name") ?: street ?: town ?: properties.text("state")
+                ?: properties.text("country") ?: continue
+            val detail = listOfNotNull(street, properties.text("district"), town, properties.text("state"), properties.text("country"))
+                .filter { it != name }
+                .distinct()
+                .joinToString(", ")
+                .takeIf { it.isNotEmpty() }
+
+            val place = Place(name, detail, GeoPoint(lat, lon))
+            if (places.none { it.name == place.name && it.detail == place.detail }) places += place
+        }
+        return places
+    }
+
+    // -------------------------------------------------------------------- HTTP
+
+    private class HttpAnswer(val code: Int, val body: String)
+
+    /**
+     * One request, off the main thread. Cancelling the caller closes the
+     * connection, so an answer nobody is waiting for is not downloaded.
+     * Sends [jsonBody] with POST when given, otherwise uses GET.
+     */
+    private suspend fun http(url: String, jsonBody: String?): HttpAnswer = suspendCancellableCoroutine { continuation ->
+        val connection = try {
+            URL(url).openConnection() as HttpURLConnection
+        } catch (e: Exception) {
+            continuation.resumeWithException(e)
+            return@suspendCancellableCoroutine
+        }
+        continuation.invokeOnCancellation { runCatching { connection.disconnect() } }
+        worker.execute {
+            try {
+                connection.connectTimeout = CONNECT_TIMEOUT_MS
+                connection.readTimeout = READ_TIMEOUT_MS
+                connection.setRequestProperty("User-Agent", USER_AGENT)
+                connection.setRequestProperty("Accept", "application/json")
+                if (jsonBody != null) {
+                    connection.requestMethod = "POST"
+                    connection.doOutput = true
+                    connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    connection.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+                }
+                val code = connection.responseCode
+                val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                continuation.resume(HttpAnswer(code, body))
+            } catch (e: Throwable) {
+                // Also reached when a cancel closed the connection under us; then nobody is listening.
+                if (continuation.isActive) continuation.resumeWithException(e)
+            } finally {
+                runCatching { connection.disconnect() }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------- JSON
+
+    /** The text at [name], or null when it is missing, null or blank. */
+    private fun JSONObject.text(name: String): String? =
+        if (isNull(name)) null else optString(name).trim().takeIf { it.isNotEmpty() }
+
+    private fun JSONObject.firstText(name: String): String? {
+        val array = optJSONArray(name) ?: return null
+        if (array.length() == 0 || array.isNull(0)) return null
+        return array.optString(0).trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun JSONObject.bearing(name: String): Double? =
+        if (isNull(name)) null else optDouble(name).takeIf { it.isFinite() }
+}
+
+/** The place search could be reached but turned the request down, with this HTTP [code]. */
+internal class SearchRefused(val code: Int) : IOException("Place search answered HTTP $code")

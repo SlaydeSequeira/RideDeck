@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+
+    <!-- For the camera tiles. The rider is only asked once a camera tile is on the dashboard. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <!-- The camera tiles are optional. Without these lines the permission above would
+         hide the app from devices that lack a camera or autofocus. -->
+    <uses-feature
+        android:name="android.hardware.camera.any"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.camera.autofocus"
+        android:required="false" />
+
+    <!-- Only to see whether Bluetooth is on, for the helmet status in quick controls.
+         Android 12 and later answer that without any permission. -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <!-- A phone without Bluetooth can still run the app. -->
+    <uses-feature
+        android:name="android.hardware.bluetooth"
+        android:required="false" />
+
+    <!-- A ride being recorded or a route being followed keeps going while the
+         screen is off or another app is in front (see core/RideKeeper.kt). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <!-- Lets that ride's notification show on Android 13 and later. Never asked
+         for on its own: the ride keeps going without it. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Spoken turn directions use the phone's own text-to-speech engine. From
+         Android 11 an app must declare this to be allowed to find that engine. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.MyApplication">
+
+        <!-- configChanges: rotating a mounted phone, or changing the font size or language,
+             must not restart the map, drop the Spotify connection, end a route or throw
+             away a layout being edited, so Compose handles all of these in place. -->
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Keeps GPS, the ride tracker and spoken directions running with the screen off. -->
+        <service
+            android:name=".core.RideKeeper"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
+        <!-- Part of Spotify's sign-in library. When Spotify's permission screen
+             runs in a browser instead of the Spotify app, the browser returns
+             here through the redirect address registered in Spotify's dashboard. -->
+        <activity
+            android:name="com.spotify.sdk.android.auth.browser.RedirectUriReceiverActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="${spotifyRedirectHost}"
+                    android:scheme="${spotifyRedirectScheme}" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>
