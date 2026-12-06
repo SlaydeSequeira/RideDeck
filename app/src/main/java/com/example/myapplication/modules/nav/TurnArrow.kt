@@ -14,6 +14,8 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -30,7 +32,11 @@ private const val SHAFT = 0.12f // thickness of an arrow's line
 private const val HEAD = 0.26f // length of an arrowhead, tip to base
 private const val SMALLEST_NUMBER_SP = 11f
 
-/** The picture for [maneuver]: which way to go, readable at a glance. Purely decorative. */
+/**
+ * The picture for [maneuver]: which way to go, readable at a glance. A screen
+ * reader hears the written instruction instead, as the words beside the arrow
+ * only name the road and would leave out which way to turn.
+ */
 @Composable
 internal fun TurnArrow(
     maneuver: Maneuver,
@@ -39,7 +45,7 @@ internal fun TurnArrow(
     quiet: Color = RideColors.Outline,
 ) {
     val measurer = rememberTextMeasurer()
-    Canvas(modifier) {
+    Canvas(modifier.semantics { contentDescription = maneuver.instruction }) {
         val side = min(size.width, size.height)
         if (side <= 0f) return@Canvas
         translate((size.width - side) / 2f, (size.height - side) / 2f) {

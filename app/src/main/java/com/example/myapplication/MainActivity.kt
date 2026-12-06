@@ -1,6 +1,7 @@
 package com.example.myapplication
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.AudioManager
@@ -8,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.addCallback
 import androidx.activity.compose.setContent
@@ -21,7 +23,9 @@ import com.example.myapplication.core.RideKeeper
 import com.example.myapplication.core.RideServices
 import com.example.myapplication.layout.LayoutStore
 import com.example.myapplication.modules.instruments.pauseRunningRide
+import com.example.myapplication.modules.instruments.resumeFuelCount
 import com.example.myapplication.modules.instruments.resumeRunningRide
+import com.example.myapplication.modules.nav.openSharedPlace
 import com.example.myapplication.spotify.SpotifyController
 import com.example.myapplication.ui.RideRoot
 import com.example.myapplication.ui.RideTheme
@@ -38,6 +42,9 @@ class MainActivity : ComponentActivity() {
 
     /** Between onStart and onStop: the only time Android lets the app start [RideKeeper]. */
     private var visible = false
+
+    /** Back on the dashboard itself: sends the app behind, as Home does (see onCreate). */
+    private lateinit var leaveRunning: OnBackPressedCallback
 
     // Spotify's own "allow this app" screen. Remote control only works once the
     // rider has agreed there; afterwards Spotify remembers the answer.
@@ -114,11 +121,17 @@ class MainActivity : ComponentActivity() {
 
         // A ride left running when the app last closed carries on recording, whatever is on screen.
         resumeRunningRide(services)
+        resumeFuelCount(services)
 
         // Back on the dashboard itself leaves the app running behind, as Home does, rather than
         // closing it mid-ride; Back inside the app (panels, pages, the editor) still goes back.
-        // Android 12 and later already do this for an app's first screen.
-        if (Build.VERSION.SDK_INT < 31) onBackPressedDispatcher.addCallback(this) { moveTaskToBack(true) }
+        // Android 12 and later do this by themselves only for an app opened from the home screen
+        // or Recents. Opened any other way (the Play Store's Open button, another app, an
+        // automation), Back there closes it, ending the route and pausing the ride. So while
+        // either is under way the app sees to it itself; otherwise Android's own animation plays.
+        leaveRunning = onBackPressedDispatcher.addCallback(this, enabled = Build.VERSION.SDK_INT < 31) {
+            moveTaskToBack(true)
+        }
         lifecycleScope.launch {
             services.backgroundWork.collect { work -> onBackgroundWork(work) }
         }
@@ -128,6 +141,36 @@ class MainActivity : ComponentActivity() {
                 RideRoot(services, layouts)
             }
         }
+
+        // Opened by a share or a map link. Not again when Android rebuilds the activity.
+        if (savedInstanceState == null) openShared(intent)
+    }
+
+    // The activity is single-task: with RideDeck already open, a share arrives here.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openShared(intent)
+    }
+
+    /**
+     * A place shared from another app (Google Maps' Share button, a WhatsApp location) or a
+     * map link opened with RideDeck (geo:, Google Maps): see the intent filters in the manifest.
+     */
+    private fun openShared(intent: Intent?) {
+        intent ?: return
+        // Reopened from Recents, Android hands back the intent the app was first started with.
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        val text = when (intent.action) {
+            Intent.ACTION_SEND -> listOfNotNull(
+                intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString(),
+                intent.getStringExtra(Intent.EXTRA_SUBJECT),
+            ).joinToString("\n")
+            Intent.ACTION_VIEW -> intent.dataString
+            else -> null
+        }
+        if (text.isNullOrBlank()) return
+        openSharedPlace(services, text.take(MAX_SHARED_LENGTH))
     }
 
     override fun onStart() {
@@ -170,6 +213,7 @@ class MainActivity : ComponentActivity() {
      * sight its notification can still change, and it can stop.
      */
     private fun onBackgroundWork(work: Map<String, String>) {
+        if (Build.VERSION.SDK_INT >= 31) leaveRunning.isEnabled = work.isNotEmpty()
         if (work.isEmpty()) {
             RideKeeper.stop(this)
             if (!visible) services.location.stop()
@@ -190,6 +234,9 @@ class MainActivity : ComponentActivity() {
 
         /** The error Spotify's sign-in returns when the rider declines. */
         const val ACCESS_DENIED = "access_denied"
+
+        /** More than any place share needs; a whole shared page of text is cut to this. */
+        const val MAX_SHARED_LENGTH = 2_000
 
         const val PROMPT_PREFS = "ride_prompts"
         const val KEY_ASKED_NOTIFICATIONS = "asked_notifications"

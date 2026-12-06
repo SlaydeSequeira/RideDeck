@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
@@ -43,6 +44,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -65,6 +67,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -75,6 +78,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -89,9 +93,12 @@ import com.example.myapplication.modules.instruments.RideTile
 import com.example.myapplication.modules.instruments.senseClock
 import com.example.myapplication.ui.Glyph
 import com.example.myapplication.ui.GlyphIcon
-import com.example.myapplication.ui.LevelBar
+import com.example.myapplication.ui.StepCapsule
+import com.example.myapplication.ui.StepEnd
+import com.example.myapplication.ui.StepReading
 import com.example.myapplication.ui.RideColors
 import com.example.myapplication.ui.RideFonts
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -103,6 +110,9 @@ private val CONTROLS_TALL_FROM = 170.dp
 
 /** From this width brightness and volume sit side by side. */
 private val CONTROLS_WIDE_FROM = 340.dp
+
+/** From this width a tall tile's status row has room for the headset's details and the phone's heat. */
+private val CONTROLS_DETAIL_FROM = 160.dp
 
 /** Battery temperatures from which the phone counts as warm, then hot: past this it slows down and stops charging. */
 private const val PHONE_WARM_C = 40f
@@ -141,7 +151,7 @@ fun QuickControlsModule(services: RideServices, modifier: Modifier = Modifier) {
                 maxHeight < CONTROLS_ROWS_FROM -> ControlsStrip(controls, maxWidth, maxHeight)
                 maxHeight < CONTROLS_TALL_FROM && maxWidth >= CONTROLS_WIDE_FROM -> ControlsWide(controls)
                 maxHeight < CONTROLS_TALL_FROM -> ControlsTwoRows(controls)
-                else -> ControlsTall(controls, maxHeight)
+                else -> ControlsTall(controls, maxWidth, maxHeight)
             }
         }
     }
@@ -165,9 +175,11 @@ private class Controls(
 /** One row: dimmer and brighter first, then the lock and the headset as width allows. */
 @Composable
 private fun ControlsStrip(c: Controls, width: Dp, height: Dp) {
-    val button = (height - 12.dp).coerceIn(36.dp, 48.dp)
     val gap = 8.dp
     val room = width - 16.dp
+    // Dimmer and brighter always show both: the narrowest tile, beside the settings button,
+    // has less room than two full-sized buttons take, so there they shrink to fit.
+    val button = (height - 12.dp).coerceIn(36.dp, 48.dp).coerceAtMost((room - gap) / 2).coerceAtLeast(0.dp)
     val fits = ((room + gap) / (button + gap)).toInt()
     val lock = fits >= 3
     val buttons = if (lock) 3 else 2
@@ -177,8 +189,7 @@ private fun ControlsStrip(c: Controls, width: Dp, height: Dp) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(gap, Alignment.CenterHorizontally),
     ) {
-        DimmerButton(c.light, button)
-        BrighterButton(c.light, button)
+        BrightnessRow(c, button, Modifier.width(button * 2 + gap), withReading = false)
         if (routeRoom >= 96.dp) RouteChip(c, Modifier.weight(1f), detail = false)
         if (lock) LockButton(c, button)
     }
@@ -191,7 +202,9 @@ private fun ControlsTwoRows(c: Controls) {
         Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.SpaceEvenly,
     ) {
-        BrightnessRow(c, 44.dp)
+        // Weighted, so the status row is measured first: a large system font squeezes the
+        // brightness reading, never the lock.
+        BrightnessRow(c, 44.dp, Modifier.weight(1f, fill = false))
         StatusRow(c, 44.dp, detail = false)
     }
 }
@@ -203,26 +216,34 @@ private fun ControlsWide(c: Controls) {
         Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.SpaceEvenly,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            BrightnessRow(c, 44.dp, Modifier.weight(1f))
-            Box(Modifier.padding(horizontal = 10.dp).width(1.dp).height(32.dp).background(RideColors.Outline))
-            VolumeRow(c, 44.dp, Modifier.weight(1f))
+        // Weighted, so the status row is measured first: a large system font squeezes the
+        // readings, never the lock.
+        Row(
+            Modifier.weight(1f, fill = false),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            BrightnessRow(c, 48.dp, Modifier.weight(1f))
+            VolumeRow(c, 48.dp, Modifier.weight(1f))
         }
         StatusRow(c, 44.dp, detail = true)
     }
 }
 
-/** Brightness, volume and status, one row each, with captions. */
+/** Brightness, volume and status, one row each. */
 @Composable
-private fun ControlsTall(c: Controls, height: Dp) {
-    val button = ((height - 52.dp) / 3).coerceIn(40.dp, 56.dp)
+private fun ControlsTall(c: Controls, width: Dp, height: Dp) {
+    val button = ((height - 44.dp) / 3).coerceIn(44.dp, 60.dp)
     Column(
         Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.SpaceEvenly,
     ) {
-        BrightnessRow(c, button, caption = true)
-        VolumeRow(c, button, caption = true)
-        StatusRow(c, button, detail = true)
+        // Weighted, so the status row is measured first: a large system font squeezes the
+        // readings, never the lock.
+        BrightnessRow(c, button, Modifier.weight(1f, fill = false))
+        VolumeRow(c, button, Modifier.weight(1f, fill = false))
+        // In a tile two cells wide, the headset needs all the room the lock leaves.
+        StatusRow(c, button, detail = width >= CONTROLS_DETAIL_FROM)
     }
 }
 
@@ -230,51 +251,59 @@ private fun ControlsTall(c: Controls, height: Dp) {
 // Rows
 // ---------------------------------------------------------------------------
 
+/**
+ * Screen brightness as one capsule: dimmer at the left end, brighter at the
+ * right, and Auto, Sun or the level between them (a tap there switches full
+ * sun on and off). A long press on either end goes back to automatic.
+ */
 @Composable
-private fun BrightnessRow(c: Controls, button: Dp, modifier: Modifier = Modifier, caption: Boolean = false) {
+private fun BrightnessRow(c: Controls, height: Dp, modifier: Modifier = Modifier, withReading: Boolean = true) {
     val light = c.light
-    Row(
-        modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        DimmerButton(light, button)
-        LevelReadout(
-            caption = if (caption) "Screen" else null,
-            value = light.label,
-            fraction = light.fraction,
-            valueColor = if (light.mode == ScreenLight.Mode.SUN) RideColors.Warn else RideColors.OnSurface,
-            spoken = "Screen brightness ${light.label}",
-            onTap = light::toggle,
-            clickLabel = if (light.mode == ScreenLight.Mode.AUTO) "Full brightness for sunlight" else "Automatic brightness",
-            modifier = Modifier.weight(1f),
-        )
-        BrighterButton(light, button)
-    }
+    val sun = light.mode == ScreenLight.Mode.SUN
+    StepCapsule(
+        down = StepEnd(
+            Glyph.SunSmall, "Dimmer", light::dimmer,
+            enabled = light.canDim, onLongClick = light::auto, longClickLabel = "Automatic brightness",
+        ),
+        // Lit while at full sun, so even the smallest tile shows that it is on.
+        up = StepEnd(
+            Glyph.Sun, "Brighter", light::brighter,
+            enabled = light.canBrighten, active = sun, onLongClick = light::auto, longClickLabel = "Automatic brightness",
+        ),
+        reading = if (withReading) {
+            StepReading(
+                value = light.label,
+                level = light.fraction,
+                spoken = "Screen brightness ${light.label}",
+                valueColor = if (sun) RideColors.Warn else RideColors.OnSurface,
+                onClick = light::toggle,
+                clickLabel = if (light.mode == ScreenLight.Mode.AUTO) "Full brightness for sunlight" else "Automatic brightness",
+            )
+        } else {
+            null
+        },
+        modifier = modifier.fillMaxWidth(),
+        height = height,
+        lit = if (sun) RideColors.Warn else RideColors.Accent,
+    )
 }
 
+/** The media volume as one capsule: down at the left end, up at the right, the level between them. */
 @Composable
-private fun VolumeRow(c: Controls, button: Dp, modifier: Modifier = Modifier, caption: Boolean = false) {
+private fun VolumeRow(c: Controls, height: Dp, modifier: Modifier = Modifier) {
     val level = c.volume.level
     val percent = level?.let { (it * 100).roundToInt() }
-    Row(
-        modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        ControlButton(Glyph.VolumeDown, "Volume down", { c.volume.step(up = false) }, button, enabled = level != null)
-        LevelReadout(
-            caption = if (caption) "Volume" else null,
+    StepCapsule(
+        down = StepEnd(Glyph.VolumeDown, "Volume down", { c.volume.step(up = false) }, enabled = level != null),
+        up = StepEnd(Glyph.VolumeUp, "Volume up", { c.volume.step(up = true) }, enabled = level != null),
+        reading = StepReading(
             value = percent?.let { "$it%" } ?: "Fixed",
-            fraction = level,
-            valueColor = RideColors.OnSurface,
+            level = level,
             spoken = if (percent != null) "Volume $percent percent" else "This phone's volume can't be changed",
-            onTap = null,
-            clickLabel = null,
-            modifier = Modifier.weight(1f),
-        )
-        ControlButton(Glyph.VolumeUp, "Volume up", { c.volume.step(up = true) }, button, enabled = level != null)
-    }
+        ),
+        modifier = modifier.fillMaxWidth(),
+        height = height,
+    )
 }
 
 @Composable
@@ -290,82 +319,6 @@ private fun StatusRow(c: Controls, button: Dp, detail: Boolean) {
         if (heat != null && (detail || heat >= PHONE_WARM_C)) HeatBadge(heat, c.fahrenheit, words = detail)
         LockButton(c, button)
     }
-}
-
-/** A setting's caption, its value and a bar showing where it sits. Tapping it does [onTap], if any. */
-@Composable
-private fun LevelReadout(
-    caption: String?,
-    value: String,
-    fraction: Float?,
-    valueColor: Color,
-    spoken: String,
-    onTap: (() -> Unit)?,
-    clickLabel: String?,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier
-            .clip(RoundedCornerShape(12.dp))
-            .then(
-                if (onTap != null) Modifier.clickable(role = Role.Button, onClickLabel = clickLabel, onClick = onTap)
-                else Modifier,
-            )
-            .clearAndSetSemantics {
-                contentDescription = spoken
-                if (onTap != null) {
-                    role = Role.Button
-                    onClick(label = clickLabel) {
-                        onTap()
-                        true
-                    }
-                }
-            }
-            .padding(horizontal = 4.dp, vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        if (caption != null) ModuleLabel(caption)
-        Text(
-            text = value,
-            color = valueColor,
-            fontSize = 17.sp,
-            fontFamily = RideFonts.Display,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            softWrap = false,
-        )
-        // While the phone decides there is no level to show, only the empty track.
-        LevelBar(fraction ?: 0f, Modifier.fillMaxWidth(), thickness = 4.dp)
-    }
-}
-
-@Composable
-private fun DimmerButton(light: ScreenLight, size: Dp) {
-    ControlButton(
-        glyph = Glyph.SunSmall,
-        description = "Dimmer",
-        onClick = light::dimmer,
-        size = size,
-        enabled = light.canDim,
-        onLongClick = light::auto,
-        longClickLabel = "Automatic brightness",
-    )
-}
-
-@Composable
-private fun BrighterButton(light: ScreenLight, size: Dp) {
-    ControlButton(
-        glyph = Glyph.Sun,
-        description = "Brighter",
-        onClick = light::brighter,
-        size = size,
-        enabled = light.canBrighten,
-        // Lit while at full sun, so even the smallest tile shows that it is on.
-        active = light.mode == ScreenLight.Mode.SUN,
-        onLongClick = light::auto,
-        longClickLabel = "Automatic brightness",
-    )
 }
 
 @Composable
@@ -537,11 +490,14 @@ private val MUSIC_OUTPUTS = setOf(
 )
 
 // The USB headset type is new in API 26; on older phones no device ever reports it, so it is harmless there.
+// Android 7 reports all USB headphones as a plain USB device, and later versions still do for
+// USB-C adapters and DACs that don't describe themselves as headphones.
 @SuppressLint("InlinedApi")
 private val WIRED_OUTPUTS = setOf(
     AudioDeviceInfo.TYPE_WIRED_HEADSET,
     AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
     AudioDeviceInfo.TYPE_USB_HEADSET,
+    AudioDeviceInfo.TYPE_USB_DEVICE,
 )
 
 /** Where the phone's sound goes, kept up to date while the tile is on screen. */
@@ -665,6 +621,8 @@ private const val UNLOCK_AT = 0.85f
 
 @Composable
 private fun TouchLock(onUnlock: () -> Unit) {
+    // A raindrop on the navigation bar's Back button would otherwise send the dashboard away.
+    BackHandler {}
     Box(
         Modifier
             .fillMaxSize()
@@ -675,7 +633,12 @@ private fun TouchLock(onUnlock: () -> Unit) {
         val travel = with(density) { (UNLOCK_TRACK_WIDTH - UNLOCK_KNOB - UNLOCK_INSET * 2).toPx() }
         var offset by remember { mutableFloatStateOf(0f) }
         val scope = rememberCoroutineScope()
+        // The knob sliding back after a slide that fell short, stopped if the rider takes hold of it again.
+        val settling = remember { arrayOfNulls<Job>(1) }
         val drag = rememberDraggableState { delta -> offset = (offset + delta).coerceIn(0f, travel) }
+        // In a right-to-left language the knob starts at the right and slides left, so the
+        // finger's movement must count the other way round too.
+        val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
         val trackShape = RoundedCornerShape(UNLOCK_KNOB / 2 + UNLOCK_INSET)
 
         // A fade behind the slider, so the tiles under it don't show through; the rest stays readable.
@@ -741,11 +704,13 @@ private fun TouchLock(onUnlock: () -> Unit) {
                         .draggable(
                             state = drag,
                             orientation = Orientation.Horizontal,
+                            reverseDirection = rtl,
+                            onDragStarted = { settling[0]?.cancel() },
                             onDragStopped = {
                                 if (offset >= travel * UNLOCK_AT) {
                                     onUnlock()
                                 } else {
-                                    scope.launch {
+                                    settling[0] = scope.launch {
                                         animate(offset, 0f, animationSpec = spring()) { value, _ -> offset = value }
                                     }
                                 }

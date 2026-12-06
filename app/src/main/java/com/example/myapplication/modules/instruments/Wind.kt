@@ -1,7 +1,10 @@
 package com.example.myapplication.modules.instruments
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,9 +17,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -30,10 +36,14 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.myapplication.core.RideServices
@@ -52,8 +62,26 @@ import kotlin.math.sin
 /** Lower than this, the tile is one reading and its caption. */
 private val WIND_ROWS_FROM = 100.dp
 
-/** Faster than this, the GPS direction is the bike's heading and the wind can be split into head and cross. */
+/** Faster than this, the GPS direction is the bike's heading and the wind can be split into head and cross... */
 private const val WIND_HEADING_FROM_MPS = 4.2
+
+/**
+ * ...and once split, it stays split down to this (about 10 km/h). With one speed for both, riding
+ * at about 15 km/h in slow traffic flipped the whole tile back and forth every few seconds.
+ */
+private const val WIND_HEADING_UNTIL_MPS = 2.8
+
+/**
+ * Lower than this under the rose, the small lines share one line, or the later one is left out.
+ * Stacked, they squeezed the reading above them to a sliver on a two-by-two tile.
+ */
+private val WIND_STACK_FROM = 60.dp
+
+/** Narrower than this, a reading leaves out its unit, as the weather tile does: beside it, the number shrank to the unit's size. */
+private val WIND_UNIT_FROM = 60.dp
+
+/** From this age the tile says how old its wind is, as the weather tile does. */
+private const val WIND_AGEING_MS = 20 * 60_000L
 
 /** Side gusts from here make a bike work to hold its line (about 30 km/h)... */
 private const val WIND_SIDE_WARN_MPS = 8.3
@@ -65,7 +93,7 @@ private const val WIND_SIDE_DANGER_MPS = 13.9
 private const val WIND_CALM_MPS = 1.0
 
 /** The wind as it meets the bike. */
-private class WindView(
+internal class WindView(
     /** The wind's speed, its gusts, and the direction it comes from, as forecast for here. */
     val speedMps: Double,
     val gustMps: Double?,
@@ -105,9 +133,22 @@ fun WindModule(services: RideServices, modifier: Modifier = Modifier) {
     val fix = location.fix
     if (fix != null) SideEffect { weather.onPosition(fix.point) }
 
-    val report = weather.report?.takeIf { weatherAgeMs(it) in 0 until WEATHER_TOO_OLD_MS }
+    // Looked at twice a minute, so that wind too old to show is dropped on time, and a refresh is
+    // asked for, even while no new position comes in (no signal indoors, or location not allowed).
+    val tick by senseClock(30_000L)
+    val latest = weather.report
+    val ageMs = remember(tick, latest) { latest?.let { weatherAgeMs(it) } ?: 0L }
+    val report = latest?.takeIf { ageMs in 0 until WEATHER_TOO_OLD_MS }
     val windMps = report?.windMps
     val fromDeg = report?.windFromDeg
+    val split = remember { booleanArrayOf(false) }
+
+    // The captions, unit and small lines sit in rows of a set size, with the reading filling what
+    // is left. A larger system font (up to 200% on Android 14) squeezed the reading to nothing on
+    // the usual tile sizes, so text here never grows past the size the layout was made for (a
+    // smaller font setting still shrinks it), as on the weather and altitude tiles.
+    val density = LocalDensity.current
+    val tileDensity = remember(density) { Density(density.density, minOf(density.fontScale, 1f)) }
     RideTile {
         if (windMps == null || fromDeg == null) {
             when {
@@ -122,16 +163,47 @@ fun WindModule(services: RideServices, modifier: Modifier = Modifier) {
             }
             return@RideTile
         }
-        val moving = location.signal == RideSignal.OK && (fix?.speedMps ?: 0f) >= WIND_HEADING_FROM_MPS && fix?.bearingDeg != null
-        val view = windView(windMps, report.windGustMps, fromDeg, if (moving) fix?.bearingDeg?.toDouble() else null)
-        val spoken = windSpoken(view, units)
-        BoxWithConstraints(modifier.fillMaxSize().clearAndSetSemantics { contentDescription = spoken }) {
-            if (maxHeight < WIND_ROWS_FROM) WindStrip(view, units) else WindPanel(view, units, roomy = maxWidth >= 230.dp && maxHeight >= 150.dp)
+        // Android promises a bearing from 0 to 360, but a position from a faulty or mock provider is only
+        // as good as that provider: a bearing that is not a number would make every sum below not a
+        // number either, and rounding the readings then throws.
+        val heading = fix?.bearingDeg?.takeIf { it.isFinite() }
+        val splitFrom = if (split[0]) WIND_HEADING_UNTIL_MPS else WIND_HEADING_FROM_MPS
+        val moving = location.signal == RideSignal.OK && (fix?.speedMps ?: 0f) >= splitFrom && heading != null
+        split[0] = moving
+        val view = windView(windMps, report.windGustMps, fromDeg, if (moving) heading?.toDouble() else null)
+        // As on the weather tile, the age is only mentioned once it matters: the numbers are getting on, or the last refresh failed.
+        val age = if (weather.failed || ageMs >= WIND_AGEING_MS) windAgeText(ageMs) else null
+        val spoken = windSpoken(view, units, age)
+        CompositionLocalProvider(LocalDensity provides tileDensity) {
+            BoxWithConstraints(
+                modifier
+                    .fillMaxSize()
+                    .then(
+                        // Location off or only approximate gives no heading to split the wind by: a tap puts that right.
+                        if (location.signal.needsRider) {
+                            Modifier.clickable(role = Role.Button, onClickLabel = location.signal.action, onClick = location.resolve)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .clearAndSetSemantics { contentDescription = spoken },
+            ) {
+                val roomy = maxWidth >= 230.dp && maxHeight >= 150.dp
+                if (maxHeight < WIND_ROWS_FROM) {
+                    WindStrip(view, units)
+                } else {
+                    WindPanel(view, units, roomy, hint = windHint(view, location.signal, roomy), age = age)
+                }
+                if (age != null && !roomy) {
+                    // No room for words: an amber dot says these numbers are not fresh, as on the weather tile.
+                    Box(Modifier.align(Alignment.TopStart).padding(6.dp).size(6.dp).background(RideColors.Warn, CircleShape))
+                }
+            }
         }
     }
 }
 
-private fun windView(speedMps: Double, gustMps: Double?, fromDeg: Double, headingDeg: Double?): WindView {
+internal fun windView(speedMps: Double, gustMps: Double?, fromDeg: Double, headingDeg: Double?): WindView {
     if (headingDeg == null || speedMps < WIND_CALM_MPS) {
         return WindView(speedMps, gustMps, fromDeg, headingDeg?.let { relative(fromDeg, it) }, null, null, null, null)
     }
@@ -153,7 +225,20 @@ private fun windView(speedMps: Double, gustMps: Double?, fromDeg: Double, headin
 /** [fromDeg] seen from a bike heading [headingDeg]: 0 head-on, 90 from the right, -90 from the left. */
 private fun relative(fromDeg: Double, headingDeg: Double): Double = ((fromDeg - headingDeg) % 360.0 + 540.0) % 360.0 - 180.0
 
-private fun windSpoken(view: WindView, units: UnitSystem): String {
+/**
+ * The line a roomy tile adds while the bike's heading is unknown: what the location lacks when that
+ * is why, or else that riding splits the wind. Riding in a calm the heading is known, so nothing.
+ */
+private fun windHint(view: WindView, signal: RideSignal, roomy: Boolean): String? =
+    if (!roomy || view.relativeDeg != null) null else signal.sentence ?: "Ride to see it on the bike"
+
+/** "5 min", "2 h": how old the wind on show is, in the weather tile's words. */
+internal fun windAgeText(ageMs: Long): String {
+    val minutes = (ageMs / 60_000L).coerceAtLeast(1L)
+    return if (minutes < 60) "$minutes min" else "${minutes / 60} h"
+}
+
+private fun windSpoken(view: WindView, units: UnitSystem, age: String?): String {
     val wind = units.speed(view.speedMps.toFloat())
     return buildString {
         append("Wind ${wind.value} ${wind.unit} from the ${SenseWindNames[senseWindIndex(view.fromDeg)]}")
@@ -169,6 +254,7 @@ private fun windSpoken(view: WindView, units: UnitSystem): String {
                 append(units.speed(abs(head).toFloat()).value).append(".")
             }
         }
+        if (age != null) append(" Last updated $age ago.")
     }
 }
 
@@ -184,10 +270,11 @@ private fun WindStrip(view: WindView, units: UnitSystem) {
         Column(Modifier.weight(1f)) {
             val side = view.sideMps
             if (side != null) {
-                ModuleLabel("Side wind · ${view.sideFrom}")
+                // On a two-cell strip the whole caption doesn't fit: the side it comes from is the part kept.
+                WindCaption(listOfNotNull("Side wind · ${view.sideFrom}", view.sideFrom))
                 WindReading(units.speed((view.sideGustMps ?: side).toFloat()).value, units, view.sideColor, Modifier.weight(1f))
             } else {
-                ModuleLabel("Wind · ${SenseWinds[senseWindIndex(view.fromDeg)]}")
+                WindCaption(listOf("Wind · ${SenseWinds[senseWindIndex(view.fromDeg)]}", "Wind"))
                 WindReading(units.speed(view.speedMps.toFloat()).value, units, RideColors.OnSurface, Modifier.weight(1f))
             }
         }
@@ -195,12 +282,15 @@ private fun WindStrip(view: WindView, units: UnitSystem) {
 }
 
 @Composable
-private fun WindPanel(view: WindView, units: UnitSystem, roomy: Boolean) {
+private fun WindPanel(view: WindView, units: UnitSystem, roomy: Boolean, hint: String?, age: String?) {
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            ModuleLabel(if (view.sideMps != null) "Side wind" else "Wind", Modifier.weight(1f))
-            ModuleLabel(
-                text = view.sideFrom?.let { "from the $it" } ?: "from ${SenseWinds[senseWindIndex(view.fromDeg)]}",
+            // On a two-cell tile both captions don't fit: the name gives way to where the wind comes from,
+            // which was left a lone "…" beside it (or cut to "FROM THE RI…" on a 360 dp wide phone).
+            WindCaption(listOf(if (view.sideMps != null) "Side wind" else "Wind"), Modifier.weight(1f))
+            val from = view.sideFrom ?: SenseWinds[senseWindIndex(view.fromDeg)]
+            WindCaption(
+                texts = listOf(if (view.sideFrom != null) "from the $from" else "from $from", from),
                 color = if (view.sideMps != null) view.sideColor else RideColors.Muted,
             )
         }
@@ -209,23 +299,24 @@ private fun WindPanel(view: WindView, units: UnitSystem, roomy: Boolean) {
             val roseSize = minOf(maxHeight, maxWidth * 0.5f)
             if (maxHeight > maxWidth * 0.85f) {
                 // Taller than wide: the rose over the numbers.
+                val stack = numbersHeight >= WIND_STACK_FROM
                 Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
                     WindRose(view, Modifier.weight(1f).fillMaxWidth().padding(vertical = 4.dp))
-                    WindNumbers(view, units, roomy, centred = true, Modifier.fillMaxWidth().height(numbersHeight))
+                    WindNumbers(view, units, hint, centred = true, stack = stack, modifier = Modifier.fillMaxWidth().height(numbersHeight))
                 }
             } else {
                 // Side by side, the rose never taking more than half, so the numbers keep their room.
                 Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                     WindRose(view, Modifier.size(roseSize).padding(vertical = 4.dp))
                     Spacer(Modifier.width(10.dp))
-                    WindNumbers(view, units, roomy, centred = false, Modifier.weight(1f).fillMaxHeight())
+                    WindNumbers(view, units, hint, centred = false, stack = true, modifier = Modifier.weight(1f).fillMaxHeight())
                 }
             }
         }
         if (roomy) {
             Text(
-                text = "Forecast for this area, not measured on the bike",
-                color = RideColors.Muted.copy(alpha = 0.7f),
+                text = if (age != null) "Forecast from $age ago, for this area" else "Forecast for this area, not measured on the bike",
+                color = if (age != null) RideColors.Warn else RideColors.Muted.copy(alpha = 0.7f),
                 fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -236,7 +327,7 @@ private fun WindPanel(view: WindView, units: UnitSystem, roomy: Boolean) {
 
 /** The reading that matters most, large, with what else shapes it in small lines under it. */
 @Composable
-private fun WindNumbers(view: WindView, units: UnitSystem, roomy: Boolean, centred: Boolean, modifier: Modifier) {
+private fun WindNumbers(view: WindView, units: UnitSystem, hint: String?, centred: Boolean, stack: Boolean, modifier: Modifier) {
     Column(
         modifier,
         verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
@@ -259,35 +350,58 @@ private fun WindNumbers(view: WindView, units: UnitSystem, roomy: Boolean, centr
                 add((if (head > 0) "Head " else "Tail ") + units.speed(abs(head).toFloat()).value)
             }
             if (side == null) view.gustMps?.let { add("Gusts ${units.speed(it.toFloat()).value}") }
-            if (side == null && roomy) add("Ride to see it on the bike")
+            if (hint != null) add(hint)
         }
-        DetailLine(lines, Modifier.fillMaxWidth(), centred = centred)
+        DetailLine(lines, Modifier.fillMaxWidth(), stack = stack, centred = centred)
     }
 }
 
 @Composable
 private fun WindReading(value: String, units: UnitSystem, color: Color, modifier: Modifier, centred: Boolean = false) {
-    Row(
-        modifier.fillMaxWidth(),
-        horizontalArrangement = if (centred) Arrangement.Center else Arrangement.Start,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        FitText(
-            text = value,
-            modifier = Modifier.weight(1f, fill = false).fillMaxHeight().alignByBaseline(),
-            color = color,
-            maxSize = 56.sp,
-            alignment = if (centred) Alignment.Center else Alignment.CenterStart,
-        )
-        Text(
-            text = units.speed(0f).unit,
-            modifier = Modifier.alignByBaseline().padding(start = 4.dp),
-            color = RideColors.Muted,
-            fontSize = 13.sp,
-            fontFamily = RideFonts.Display,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-        )
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        // The unit takes its room first: on a two-cell strip it left the number no bigger than itself.
+        val showUnit = maxWidth >= WIND_UNIT_FROM
+        Row(
+            Modifier.fillMaxSize(),
+            horizontalArrangement = if (centred) Arrangement.Center else Arrangement.Start,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FitText(
+                text = value,
+                modifier = Modifier.weight(1f, fill = false).fillMaxHeight().alignByBaseline(),
+                color = color,
+                maxSize = 56.sp,
+                alignment = if (centred) Alignment.Center else Alignment.CenterStart,
+            )
+            if (showUnit) {
+                Text(
+                    text = units.speed(0f).unit,
+                    modifier = Modifier.alignByBaseline().padding(start = 4.dp),
+                    color = RideColors.Muted,
+                    fontSize = 13.sp,
+                    fontFamily = RideFonts.Display,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * A caption in the first of [texts] that fits whole, or none when none does. Cut short, a caption
+ * lost the very word that mattered ("SIDE WIND · RI…") or was left a lone "…".
+ */
+@Composable
+private fun WindCaption(texts: List<String>, modifier: Modifier = Modifier, color: Color = RideColors.Muted) {
+    Layout(content = { texts.forEach { ModuleLabel(it, color = color) } }, modifier = modifier) { measurables, constraints ->
+        val whole = measurables.firstOrNull { it.maxIntrinsicWidth(constraints.maxHeight) <= constraints.maxWidth }
+        if (whole == null) {
+            layout(constraints.minWidth, constraints.minHeight) {}
+        } else {
+            val placeable = whole.measure(constraints)
+            layout(placeable.width, placeable.height) { placeable.placeRelative(0, 0) }
+        }
     }
 }
 

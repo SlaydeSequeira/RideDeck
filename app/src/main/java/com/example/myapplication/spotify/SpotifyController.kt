@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.example.myapplication.BuildConfig
@@ -86,10 +87,16 @@ class SpotifyController {
     var notice: String? by mutableStateOf(null)
         private set
 
+    /**
+     * Goes up by one with every attempt to connect. A new attempt leaves [status] at Connecting,
+     * so this is what tells the tile that "Try again" has started one afresh.
+     */
+    var attempt: Int by mutableIntStateOf(0)
+        private set
+
     private var remote: SpotifyAppRemote? = null
     private var subscription: Subscription<PlayerState>? = null
     private var artworkKey: String? = null
-    private var attempt = 0
     private var foreground = false
 
     /** When the attempt now under way began, on the SystemClock.elapsedRealtime clock. */
@@ -127,6 +134,9 @@ class SpotifyController {
             .build()
         SpotifyAppRemote.connect(context, params, object : Connector.ConnectionListener {
             override fun onConnected(appRemote: SpotifyAppRemote) {
+                // The SDK calls this again on every account status Spotify reports over the same
+                // connection. It is set up already; subscribing again would deliver every update twice.
+                if (appRemote === remote) return
                 if (thisAttempt != attempt || !foreground) {
                     // Finished while we were in the background (typically behind
                     // Spotify's consent screen). Drop it; onStart reconnects.

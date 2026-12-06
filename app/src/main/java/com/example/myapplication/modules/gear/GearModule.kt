@@ -20,6 +20,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -33,16 +36,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -73,6 +81,15 @@ private val GEAR_ROW_FROM = 100.dp
 /** From this size there is room for numbered segments and the bike's details. */
 private val GEAR_LARGE_FROM_HEIGHT = 190.dp
 private val GEAR_LARGE_FROM_WIDTH = 230.dp
+
+/**
+ * Narrower than this (a tile two cells wide) the words beside the gear take their short
+ * forms; the long ones would squeeze the gear off the tile.
+ */
+private val GEAR_NARROW_BELOW = 165.dp
+
+/** Asked inside the tile after a long stop. */
+private const val PRE_RIDE_QUESTION = "Riding solo or two-up?"
 
 /** A new advice shows in the accent colour this long, so the change catches the eye. */
 private const val GEAR_FLASH_MS = 1_500L
@@ -112,8 +129,11 @@ fun GearModule(services: RideServices, modifier: Modifier = Modifier) {
                     onAction = { editing = true },
                 )
             } else {
-                val moving = location.signal == RideSignal.OK && gear.speedMps >= ASKING_BELOW_MPS
-                if (!moving && bikes.needsCheck(wallNow)) {
+                // The question only comes up at a speed known to be low. While GPS is still searching
+                // (or has lost the sky, or gives no speed) the bike may already be on its way.
+                val speed = gear.speedMps
+                val slow = location.signal == RideSignal.OK && speed != null && speed < ASKING_BELOW_MPS
+                if (slow && bikes.needsCheck(wallNow)) {
                     PreRideCard(profile, bikes.twoUp, onAnswer = bikes::confirm, onEdit = { editing = true })
                 } else {
                     AdviceTile(gear, profile, bikes.twoUp, location, onEdit = { editing = true })
@@ -164,7 +184,9 @@ private class GearView(
 }
 
 private fun gearView(gear: GearService, profile: BikeProfile, twoUp: Boolean, location: RideLocation): GearView {
-    val live = location.signal == RideSignal.OK
+    // Fresh positions without a speed (from Wi-Fi or the mobile network) give no gear: as good as no GPS.
+    val signal = if (location.signal == RideSignal.OK && gear.speedMps == null) RideSignal.STALE else location.signal
+    val live = signal == RideSignal.OK
     val advice = if (live) gear.advice else null
     val stopped = advice == null || advice.state == GearState.STOPPED
     val engineBrake = advice?.state == GearState.ENGINE_BRAKE
@@ -177,7 +199,7 @@ private fun gearView(gear: GearService, profile: BikeProfile, twoUp: Boolean, lo
     }
     val bike = "${profile.cc} cc · ${profile.gears} gears · ${if (twoUp) "two-up" else "solo"}"
     val spoken = when {
-        advice == null -> "Gear advice. ${location.signal.sentence ?: "Waiting for GPS"}. Set for $bike."
+        advice == null -> "Gear advice. ${signal.sentence ?: "Waiting for GPS"}. Set for $bike."
         stopped -> "Stopped. Pull away in first. Set for $bike. Double-tap to edit."
         else -> buildString {
             append("Suggested gear ${advice.gear} of ${profile.gears}")
@@ -199,7 +221,7 @@ private fun gearView(gear: GearService, profile: BikeProfile, twoUp: Boolean, lo
         slopePercent = slopePercent,
         twoUp = twoUp,
         fine = if (advice == null) emptySet() else gear.fine,
-        status = location.signal.word,
+        status = signal.word,
         source = source,
         bike = bike,
         spoken = spoken,
@@ -232,8 +254,8 @@ private fun AdviceTile(gear: GearService, profile: BikeProfile, twoUp: Boolean, 
     ) {
         when {
             maxHeight < GEAR_ROW_FROM -> GearStrip(view)
-            maxHeight >= GEAR_LARGE_FROM_HEIGHT && maxWidth >= GEAR_LARGE_FROM_WIDTH -> GearPanel(view, large = true)
-            else -> GearPanel(view, large = false)
+            maxHeight >= GEAR_LARGE_FROM_HEIGHT && maxWidth >= GEAR_LARGE_FROM_WIDTH -> GearPanel(view, large = true, narrow = false)
+            else -> GearPanel(view, large = false, narrow = maxWidth < GEAR_NARROW_BELOW)
         }
     }
 }
@@ -248,9 +270,16 @@ private fun GearStrip(view: GearView) {
         GearDigit(view, Modifier.weight(1f).fillMaxHeight(), totalSize = 13)
         Spacer(Modifier.width(6.dp))
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            ModuleLabel("Gear")
-            val (word, color) = stripWord(view)
-            if (word != null) ModuleLabel(word, color = color)
+            if (view.engineBrake) {
+                // On one line under the caption, "Engine brake" is wide enough to squeeze the gear
+                // off a tile two cells wide: it takes the caption's line instead.
+                ModuleLabel("Engine", color = RideColors.Warn)
+                ModuleLabel("brake", color = RideColors.Warn)
+            } else {
+                ModuleLabel("Gear")
+                val (word, color) = stripWord(view)
+                if (word != null) ModuleLabel(word, color = color)
+            }
         }
     }
 }
@@ -258,7 +287,6 @@ private fun GearStrip(view: GearView) {
 private fun stripWord(view: GearView): Pair<String?, Color> = when {
     view.status != null -> view.status to RideColors.Warn
     view.stopped -> "Stopped" to RideColors.Muted
-    view.engineBrake -> "Engine brake" to RideColors.Warn
     view.slopePercent != null -> slopeText(view.slopePercent) to RideColors.OnSurface
     view.twoUp -> "2 up" to RideColors.Muted
     else -> null to RideColors.Muted
@@ -266,15 +294,22 @@ private fun stripWord(view: GearView): Pair<String?, Color> = when {
 
 private fun slopeText(percent: Int): String = if (percent > 0) "▲ $percent%" else "▼ ${-percent}%"
 
-/** The gear large on the left with what shapes it on the right, the gears as segments below. */
+/**
+ * The gear large on the left with what shapes it on the right, the gears as segments below.
+ * On a [narrow] tile the notes are short, on two lines where they must be, and "Stopped"
+ * moves up into the caption row.
+ */
 @Composable
-private fun GearPanel(view: GearView, large: Boolean) {
+private fun GearPanel(view: GearView, large: Boolean, narrow: Boolean) {
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             ModuleLabel("Gear", Modifier.weight(1f))
             when {
                 view.status != null -> ModuleLabel(view.status, color = RideColors.Warn)
                 large && view.source != null -> ModuleLabel(view.source)
+                // As the one-row strip says it. Beside the gear "Pull away in 1st" needs 60 dp even on two
+                // lines, more with a larger font: on a phone 360 dp wide it crowded out the gear and its total.
+                narrow && view.stopped && view.advised != null -> ModuleLabel("Stopped")
             }
         }
         Row(Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -283,15 +318,19 @@ private fun GearPanel(view: GearView, large: Boolean) {
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 when {
                     view.stopped -> {
-                        GearNote("Pull away in 1st", RideColors.OnSurface)
-                        GearNote(if (view.twoUp) "Two-up" else "Solo", RideColors.Muted)
+                        // Without a position the bike may be anywhere, a tunnel at speed too: only the load is said.
+                        if (view.advised != null && !narrow) GearNote("Pull away in 1st", RideColors.OnSurface)
+                        // Narrow, the answer pills' short "2 up": "Two-up" leaves too little for the gear's total.
+                        GearNote(if (!view.twoUp) "Solo" else if (narrow) "2 up" else "Two-up", RideColors.Muted)
                     }
                     else -> {
-                        if (view.engineBrake) GearNote("Engine brake", RideColors.Warn)
-                        if (view.slopePercent != null) {
-                            GearNote(slopeText(view.slopePercent) + if (view.slopePercent > 0) " uphill" else " downhill", RideColors.OnSurface)
+                        if (view.engineBrake) GearNote(if (narrow) "Engine\nbrake" else "Engine brake", RideColors.Warn)
+                        // Narrow, the arrow alone says which way, and engine braking already says downhill.
+                        if (view.slopePercent != null && !(narrow && view.engineBrake)) {
+                            val way = if (narrow) "" else if (view.slopePercent > 0) " uphill" else " downhill"
+                            GearNote(slopeText(view.slopePercent) + way, RideColors.OnSurface)
                         }
-                        if (view.twoUp) GearNote("Two-up", RideColors.Muted)
+                        if (view.twoUp) GearNote(if (narrow) "2 up" else "Two-up", RideColors.Muted)
                     }
                 }
             }
@@ -311,6 +350,7 @@ private fun GearPanel(view: GearView, large: Boolean) {
     }
 }
 
+/** One note beside the gear; a short one may take two lines, at its own line breaks only. */
 @Composable
 private fun GearNote(text: String, color: Color) {
     Text(
@@ -319,14 +359,15 @@ private fun GearNote(text: String, color: Color) {
         fontSize = 15.sp,
         fontFamily = RideFonts.Display,
         fontWeight = FontWeight.SemiBold,
-        maxLines = 1,
+        textAlign = TextAlign.End,
+        maxLines = 2,
         softWrap = false,
     )
 }
 
 /**
- * The advised gear as large as the room allows, with "/5" beside it. A new
- * advice slides in from the direction it moved and flashes in the accent colour.
+ * The advised gear as large as the room allows, with "/5" beside it where that fits whole. A
+ * new advice slides in from the direction it moved and flashes in the accent colour.
  */
 @Composable
 private fun GearDigit(view: GearView, modifier: Modifier, totalSize: Int) {
@@ -370,7 +411,19 @@ private fun GearDigit(view: GearView, modifier: Modifier, totalSize: Int) {
         )
         Text(
             text = "/${view.total}",
-            modifier = Modifier.alignByBaseline().padding(start = 3.dp),
+            modifier = Modifier
+                .alignByBaseline()
+                // Whole or not at all. The gear takes its room first; where too little is left (a tile
+                // two cells wide on a phone 360 dp wide, or a large font) "/5" would be cut in half.
+                .layout { measurable, constraints ->
+                    val total = measurable.measure(constraints.copy(maxWidth = Constraints.Infinity))
+                    if (total.width > constraints.maxWidth) {
+                        layout(0, 0) {}
+                    } else {
+                        layout(total.width, total.height) { total.place(0, 0) }
+                    }
+                }
+                .padding(start = 3.dp),
             color = RideColors.Muted,
             fontSize = totalSize.sp,
             fontFamily = RideFonts.Display,
@@ -434,9 +487,11 @@ private fun GearSegments(view: GearView, numbers: Boolean) {
 private fun PreRideCard(profile: BikeProfile, twoUp: Boolean, onAnswer: (Boolean) -> Unit, onEdit: () -> Unit) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         if (maxHeight < GEAR_ROW_FROM) {
-            // "Riding" over the answers when the row is tall enough to keep them a good size to tap.
-            val captioned = maxHeight >= 58.dp
-            val height = if (captioned) (maxHeight - 26.dp).coerceIn(32.dp, 44.dp) else (maxHeight - 12.dp).coerceIn(36.dp, 48.dp)
+            // "Riding" over the answers when the row is tall enough to keep them a good size to tap. The
+            // caption grows with the phone's font size, so its room is worked out from sp.
+            val captionRoom = with(LocalDensity.current) { 13.sp.toDp() } + 13.dp
+            val captioned = maxHeight - captionRoom >= 32.dp
+            val height = if (captioned) (maxHeight - captionRoom).coerceIn(32.dp, 44.dp) else (maxHeight - 12.dp).coerceIn(36.dp, 48.dp)
             Column(
                 Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
@@ -449,56 +504,88 @@ private fun PreRideCard(profile: BikeProfile, twoUp: Boolean, onAnswer: (Boolean
             }
         } else {
             val captioned = maxHeight >= 150.dp
+            val density = LocalDensity.current
+            // Too narrow for the question on one line, it may take a second where the tile is tall
+            // enough. The room for two lines with the answers, and for the bike's line under them,
+            // grows with the phone's font size, so it is worked out from sp.
+            val twoLines = with(density) { (16.sp.toDp() * 2 + (if (captioned) 11.sp.toDp() else 0.dp)) * 1.2f } + 60.dp
+            val bikeRoom = with(density) { 13.sp.toDp() * 1.2f } + 4.dp
+            val questionLines = if (maxHeight >= twoLines) 2 else 1
+            // Where the question needs two lines and the tile is too short for the bike's line as well
+            // (two and three cells wide on a phone 360 dp wide, where two rows are about 110 dp tall),
+            // the question comes first: cut short, it asks nothing. Once answered, a tap on the tile edits.
+            val measurer = rememberTextMeasurer()
+            val questionStyle = LocalTextStyle.current.merge(TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold))
+            val oneLine = measurer.measure(PRE_RIDE_QUESTION, questionStyle, maxLines = 1, softWrap = false).size.width <=
+                with(density) { (maxWidth - 24.dp).roundToPx() }
+            val bikeShown = oneLine || questionLines == 1 || maxHeight >= twoLines + bikeRoom
+            // A narrow tile leaves out the gear count, which would push "Edit" off the end.
+            val narrow = maxWidth < GEAR_NARROW_BELOW
             Column(
                 Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.SpaceEvenly,
             ) {
                 if (captioned) ModuleLabel("Before you ride")
                 Text(
-                    text = "Riding solo or two-up?",
+                    text = PRE_RIDE_QUESTION,
                     color = RideColors.OnSurface,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = questionLines,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AnswerPill("Solo", selected = !twoUp, 44.dp, Modifier.weight(1f)) { onAnswer(false) }
                     AnswerPill("2 up", selected = twoUp, 44.dp, Modifier.weight(1f)) { onAnswer(true) }
                 }
-                Text(
-                    text = "${profile.cc} cc · ${profile.gears} gears · Edit",
-                    color = RideColors.Muted,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(role = Role.Button, onClickLabel = "Edit your bike", onClick = onEdit)
-                        .padding(vertical = 2.dp),
-                )
+                if (bikeShown) {
+                    Text(
+                        text = if (narrow) "${profile.cc} cc · Edit" else "${profile.cc} cc · ${profile.gears} gears · Edit",
+                        color = RideColors.Muted,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button, onClickLabel = "Edit your bike", onClick = onEdit)
+                            .padding(vertical = 2.dp),
+                    )
+                }
             }
         }
     }
 }
 
+/** A pill to tap. With [lastTime] the lit one is the rider's answer from last time, and is announced so. */
 @Composable
-private fun AnswerPill(label: String, selected: Boolean, height: Dp, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun AnswerPill(
+    label: String,
+    selected: Boolean,
+    height: Dp,
+    modifier: Modifier = Modifier,
+    lastTime: Boolean = true,
+    onClick: () -> Unit,
+) {
     Box(
         modifier
             .height(height)
             .clip(RoundedCornerShape(height / 2))
             .background(if (selected) RideColors.Accent else RideColors.SurfaceHigh)
             .clickable(role = Role.Button, onClick = onClick)
-            .semantics { if (selected) contentDescription = "$label, as last time" },
+            .semantics { if (selected) contentDescription = if (lastTime) "$label, as last time" else "$label, selected" },
         contentAlignment = Alignment.Center,
     ) {
-        Text(
+        // Shrinks to fit rather than break inside the word ("Sol", or "100" on the 1000 pill) with a
+        // large font size, a wider phone font or a narrow tile.
+        BasicText(
             text = label,
-            color = if (selected) Color.Black else RideColors.OnSurface,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 4.dp),
+            style = LocalTextStyle.current.merge(
+                TextStyle(color = if (selected) Color.Black else RideColors.OnSurface, fontWeight = FontWeight.SemiBold),
+            ),
             maxLines = 1,
+            softWrap = false,
+            autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = 16.sp, stepSize = 1.sp),
         )
     }
 }
@@ -587,7 +674,7 @@ private fun BikeSetupDialog(
         RideTextField(ccText, ::setCc, "e.g. 150", keyboardType = KeyboardType.Number)
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             for (choice in CC_CHOICES) {
-                AnswerPill("$choice", selected = cc == choice, 40.dp, Modifier.width(64.dp)) { setCc("$choice") }
+                AnswerPill("$choice", selected = cc == choice, 40.dp, Modifier.width(64.dp), lastTime = false) { setCc("$choice") }
             }
         }
         if (ccText.isNotEmpty() && !ccOk) FieldNote("Between 50 and 2,500 cc", RideColors.Danger)
@@ -650,8 +737,8 @@ private fun BikeSetupDialog(
 
         FieldLabel("This ride")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AnswerPill("Solo", selected = !twoUp, 44.dp, Modifier.weight(1f)) { twoUp = false }
-            AnswerPill("2 up", selected = twoUp, 44.dp, Modifier.weight(1f)) { twoUp = true }
+            AnswerPill("Solo", selected = !twoUp, 44.dp, Modifier.weight(1f), lastTime = false) { twoUp = false }
+            AnswerPill("2 up", selected = twoUp, 44.dp, Modifier.weight(1f), lastTime = false) { twoUp = true }
         }
         Text(
             text = "For bikes with a gearbox: scooters and automatics change gear by themselves. Stays on this phone.",

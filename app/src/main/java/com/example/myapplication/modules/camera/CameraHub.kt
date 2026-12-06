@@ -35,8 +35,13 @@ internal enum class CameraProblem(val message: String, val short: String, val ca
     IN_USE("Another app is using this camera.", "In use by another app.", true),
     TOO_MANY_OPEN("Too many cameras are open on this phone.", "Too many cameras open.", true),
 
-    /** Turned off by the phone's owner or administrator. Trying again can't change that. */
-    SWITCHED_OFF("The camera is switched off on this phone.", "Camera is switched off.", false),
+    /**
+     * Turned off for the whole phone: by the "Camera access" switch (Android 12 and later, on
+     * phones whose camera can't send a blank picture instead), the phone maker's own privacy
+     * settings, or an administrator. The rider can turn the first two back on in a moment, but
+     * Android doesn't reopen the camera by itself after this, so the tile offers to try again.
+     */
+    SWITCHED_OFF("The camera is switched off on this phone.", "Camera is switched off.", true),
     DO_NOT_DISTURB("Do Not Disturb is blocking the camera.", "Blocked by Do Not Disturb.", true),
     DISCONNECTED("This camera was disconnected.", "Camera disconnected.", true),
     STOPPED("The camera stopped working.", "Camera stopped working.", true),

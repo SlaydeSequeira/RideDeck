@@ -16,11 +16,14 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,12 +44,16 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -88,9 +95,11 @@ import kotlin.math.sin
 
 // Open-Meteo: free weather data, no account or key. https://open-meteo.com
 private const val WEATHER_ENDPOINT = "https://api.open-meteo.com/v1/forecast"
+// The hours start at the current one, whose numbers are about the hour before it (see
+// weatherHourStart), so five of them give this hour and the three after it.
 private const val WEATHER_QUERY =
     "current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation,is_day" +
-        "&hourly=precipitation_probability,weather_code&forecast_hours=4&wind_speed_unit=ms&timezone=auto"
+        "&hourly=precipitation_probability,weather_code,is_day&forecast_hours=5&wind_speed_unit=ms&timezone=auto"
 
 private const val WEATHER_REFRESH_MS = 15 * 60_000L
 private const val WEATHER_REFRESH_M = 5_000.0
@@ -153,22 +162,30 @@ private fun WeatherTile(service: WeatherService, units: UnitSystem, fahrenheit: 
     val ageMs = remember(tick, latest) { latest?.let { weatherAgeMs(it) } ?: 0L }
     val report = latest?.takeIf { ageMs in 0 until WEATHER_TOO_OLD_MS }
 
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val w = maxWidth
-        val h = maxHeight
-        when {
-            report != null -> WeatherReadout(
-                report = report,
-                units = units,
-                fahrenheit = fahrenheit,
-                // Only mentioned once it matters: the data is getting on, or the last refresh failed.
-                age = if (service.failed || ageMs >= WEATHER_AGEING_MS) weatherAgeText(ageMs) else null,
-                ageMs = ageMs,
-                w = w,
-                h = h,
-            )
-            service.failed && !service.loading -> WeatherProblem(compact = h < 110.dp || w < 150.dp, onRetry = service::retry)
-            else -> ModuleMessage("Getting the weather…")
+    // The lines of words here take the room they need and the temperature gets what is left,
+    // so a larger system font only pushed the temperature out of the tile (at the largest
+    // settings it was gone). Text here never grows past the size the layouts were made for;
+    // a smaller font setting still shrinks it.
+    val density = LocalDensity.current
+    val tileDensity = remember(density) { Density(density.density, min(density.fontScale, 1f)) }
+    CompositionLocalProvider(LocalDensity provides tileDensity) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val w = maxWidth
+            val h = maxHeight
+            when {
+                report != null -> WeatherReadout(
+                    report = report,
+                    units = units,
+                    fahrenheit = fahrenheit,
+                    // Only mentioned once it matters: the data is getting on, or the last refresh failed.
+                    age = if (service.failed || ageMs >= WEATHER_AGEING_MS) weatherAgeText(ageMs) else null,
+                    ageMs = ageMs,
+                    w = w,
+                    h = h,
+                )
+                service.failed && !service.loading -> WeatherProblem(compact = h < 110.dp || w < 150.dp, onRetry = service::retry)
+                else -> ModuleMessage("Getting the weather…")
+            }
         }
     }
 }
@@ -229,13 +246,16 @@ private fun WeatherReadout(
         if (age != null) append(". Last updated $age ago")
     }
 
-    Box(Modifier.fillMaxSize().semantics { contentDescription = spoken }) {
+    // Read out as the one sentence above, not again word by word.
+    Box(Modifier.fillMaxSize().clearAndSetSemantics { contentDescription = spoken }) {
         when {
             h < 100.dp -> WeatherSmall(report, temperature, kind, rain, wind, age, wide = w >= 230.dp)
             h >= 230.dp && w >= 170.dp ->
                 WeatherLarge(report, fahrenheit, temperature, kind, name, rain, wind, age, hours, nowMs, w, h)
-            w < 160.dp -> WeatherNarrow(report, temperature, kind, name, rain, wind, age, tall = h >= 170.dp)
-            else -> WeatherMedium(report, temperature, kind, name, rain, wind, age, brief = w < 210.dp)
+            // Also a tile too tall for the medium layout but too narrow for the large one: in the
+            // medium layout its temperature stayed as small as on a tile half its height.
+            w < 160.dp || h >= 230.dp -> WeatherNarrow(report, temperature, kind, name, rain, wind, age, tall = h >= 170.dp)
+            else -> WeatherMedium(report, temperature, kind, name, rain, wind, age, iconMax = w * 0.38f)
         }
     }
 }
@@ -261,7 +281,7 @@ private fun WeatherSmall(
             if (wide) {
                 WeatherTemperature(temperature, Modifier.fillMaxHeight(), showUnit = true)
                 Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
-                    if (rain != null) WeatherRainLine(rain.text, rain.level, 13)
+                    if (rain != null) WeatherRainFit(rain, 13)
                     if (wind != null) WeatherWind(wind, report.windFromDeg)
                 }
             } else {
@@ -285,7 +305,7 @@ private fun WeatherMedium(
     rain: WeatherRain?,
     wind: Quantity?,
     age: String?,
-    brief: Boolean,
+    iconMax: Dp,
 ) {
     Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Row(
@@ -293,16 +313,26 @@ private fun WeatherMedium(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            WeatherIcon(kind, report.isDay, Modifier.fillMaxHeight().aspectRatio(1f, matchHeightConstraintsFirst = true))
-            Column(Modifier.weight(1f).fillMaxHeight()) {
+            // The caption in the tile's top left corner, where every other tile has it, with the
+            // picture under it, so that the temperature beside them keeps the full height of both.
+            Column(Modifier.fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 WeatherCaption(age, roomy = false)
-                WeatherTemperature(temperature, Modifier.weight(1f).fillMaxWidth(), showUnit = true)
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    // Capped like the large tile's picture: filling the height of a squarish tile, it
+                    // left the temperature beside it a sliver.
+                    WeatherIcon(
+                        kind,
+                        report.isDay,
+                        Modifier.heightIn(max = iconMax).fillMaxHeight().aspectRatio(1f, matchHeightConstraintsFirst = true),
+                    )
+                }
             }
+            WeatherTemperature(temperature, Modifier.weight(1f).fillMaxHeight(), showUnit = true)
         }
         WeatherName(name, 15)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(Modifier.weight(1f)) {
-                if (rain != null) WeatherRainLine(if (brief) rain.brief else rain.text, rain.level, 13)
+                if (rain != null) WeatherRainFit(rain, 13)
             }
             if (wind != null) WeatherWind(wind, report.windFromDeg)
         }
@@ -375,7 +405,7 @@ private fun WeatherLarge(
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(Modifier.weight(1f)) {
-                if (rain != null) WeatherRainLine(rain.text, rain.level, 14)
+                if (rain != null) WeatherRainFit(rain, 14)
             }
             report.feelsLikeC?.let { feels ->
                 Text(
@@ -405,7 +435,8 @@ private fun WeatherHours(hours: List<WeatherHour>, nowMs: Long, isDay: Boolean) 
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     ModuleLabel(if (current) "Now" else weatherHourLabel(hour.hour, twentyFourHour))
-                    WeatherIcon(weatherKind(hour.code), isDay, Modifier.size(22.dp))
+                    // "Now" matches the big picture above; the hours after it have their own day or night.
+                    WeatherIcon(weatherKind(hour.code), if (current) isDay else (hour.isDay ?: isDay), Modifier.size(22.dp))
                     Text(
                         text = hour.rainChance?.let { "$it%" } ?: "–",
                         color = weatherRainColor(weatherRainLevel(hour.rainChance ?: 0), quiet = RideColors.Muted),
@@ -433,18 +464,23 @@ private fun WeatherCaption(age: String?, roomy: Boolean) {
 /** The temperature as large as its box allows, with the C or F small beside it. */
 @Composable
 private fun WeatherTemperature(temperature: Quantity, modifier: Modifier, showUnit: Boolean) {
-    Row(modifier, verticalAlignment = Alignment.Top) {
-        FitText("${temperature.value}°", Modifier.fillMaxHeight().weight(1f, fill = false), alignment = Alignment.CenterStart)
-        if (showUnit) {
-            Text(
-                text = temperature.unit.removePrefix("°"),
-                color = RideColors.Muted,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                fontFamily = RideFonts.Display,
-                maxLines = 1,
-                modifier = Modifier.padding(start = 2.dp, top = 4.dp),
-            )
+    // The unit stays at the number's top corner. Pinned to the box's top instead, it was left
+    // on its own far above the number whenever the box is taller than the number (a squarish
+    // or large tile, where the width sets the size).
+    Box(modifier, contentAlignment = Alignment.CenterStart) {
+        Row(verticalAlignment = Alignment.Top) {
+            FitText("${temperature.value}°", Modifier.weight(1f, fill = false), alignment = Alignment.CenterStart)
+            if (showUnit) {
+                Text(
+                    text = temperature.unit.removePrefix("°"),
+                    color = RideColors.Muted,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFamily = RideFonts.Display,
+                    maxLines = 1,
+                    modifier = Modifier.padding(start = 2.dp, top = 4.dp),
+                )
+            }
         }
     }
 }
@@ -459,6 +495,26 @@ private fun WeatherName(name: String, size: Int) {
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
     )
+}
+
+/**
+ * The rain in words: the whole sentence where it fits on its line, otherwise the short one.
+ * The room depends on the phone's font and on what shares the line (the temperature's digits,
+ * the wind), so the words are measured: guessed from the tile's width, "Rain 60% within 3 h"
+ * was still cut to "Rain 60% withi…" on common sizes.
+ */
+@Composable
+private fun WeatherRainFit(rain: WeatherRain, size: Int) {
+    val measurer = rememberTextMeasurer()
+    val style = LocalTextStyle.current.merge(TextStyle(fontSize = size.sp, fontWeight = FontWeight.Medium))
+    BoxWithConstraints {
+        val room = constraints.maxWidth
+        val text = remember(rain, room, style, measurer) {
+            val whole = measurer.measure(rain.text, style, maxLines = 1, softWrap = false).size.width
+            if (whole <= room) rain.text else rain.brief
+        }
+        WeatherRainLine(text, rain.level, size)
+    }
 }
 
 @Composable
@@ -536,6 +592,8 @@ internal data class WeatherHour(
     val startMs: Long?,
     val rainChance: Int?,
     val code: Int,
+    /** Daylight as the hour begins; null when the service didn't say. */
+    val isDay: Boolean? = null,
 )
 
 internal data class WeatherReport(
@@ -554,7 +612,7 @@ internal data class WeatherReport(
     /** The strongest gusts expected now; null in answers saved before gusts were asked for. */
     val windGustMps: Double?,
     val precipitationMm: Double,
-    /** The hour it was fetched in first, then the ones after it. */
+    /** The hour before the one it was fetched in first, then the ones after it. */
     val hours: List<WeatherHour>,
 )
 
@@ -571,7 +629,8 @@ private fun weatherKind(code: Int): WeatherKind = when (code) {
     51, 53, 55, 56, 57 -> WeatherKind.DRIZZLE
     61, 63, 65, 66, 67, 80, 81, 82 -> WeatherKind.RAIN
     71, 73, 75, 77, 85, 86 -> WeatherKind.SNOW
-    95, 96, 99 -> WeatherKind.THUNDER
+    // Models that don't forecast hail give a strong storm as 97.
+    95, 96, 97, 99 -> WeatherKind.THUNDER
     else -> WeatherKind.CLOUD
 }
 
@@ -597,6 +656,7 @@ private fun weatherName(code: Int): String = when (code) {
     85, 86 -> "Snow showers"
     95 -> "Thunderstorm"
     96, 99 -> "Thunderstorm, hail"
+    97 -> "Heavy thunderstorm"
     else -> ""
 }
 
@@ -649,14 +709,16 @@ private fun parseWeather(body: String, at: GeoPoint, fetchedAtMs: Long): Weather
         val times = hourly.optJSONArray("time")
         val chances = hourly.optJSONArray("precipitation_probability")
         val codes = hourly.optJSONArray("weather_code")
+        val days = hourly.optJSONArray("is_day")
         for (i in 0 until (times?.length() ?: 0)) {
             val time = times?.optString(i)
             hours += WeatherHour(
-                // "2026-12-05T20:00": the two digits after the T are the hour where the rider is.
-                hour = time?.substringAfter('T', "")?.take(2)?.toIntOrNull(),
+                hour = weatherHourOfDay(time),
                 startMs = weatherHourStart(time, utcOffsetS),
                 rainChance = chances?.takeIf { i < it.length() && !it.isNull(i) }?.optInt(i),
                 code = codes?.takeIf { i < it.length() && !it.isNull(i) }?.optInt(i, -1) ?: -1,
+                // Day or night is given for the moment itself, so the hour's start is the time before.
+                isDay = days?.takeIf { i in 1..it.length() && !it.isNull(i - 1) }?.optInt(i - 1)?.let { it != 0 },
             )
         }
     }
@@ -677,16 +739,24 @@ private fun parseWeather(body: String, at: GeoPoint, fetchedAtMs: Long): Weather
     null
 }
 
-/** "2026-12-05T20:00", local time [utcOffsetS] seconds ahead of UTC, as a moment on the wall clock. */
-private fun weatherHourStart(time: String?, utcOffsetS: Int): Long? {
+/**
+ * The service gives the rain of the hour up to each of its times: "2026-12-05T20:00" holds
+ * the chance of rain from 19:00 to 20:00. This is when that hour begins, on the wall clock,
+ * for a [time] in local time [utcOffsetS] seconds ahead of UTC.
+ */
+internal fun weatherHourStart(time: String?, utcOffsetS: Int): Long? {
     if (time.isNullOrEmpty()) return null
     return try {
         val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
-        format.parse(time)?.time?.minus(utcOffsetS * 1000L)
+        format.parse(time)?.time?.minus(utcOffsetS * 1000L + WEATHER_HOUR_MS)
     } catch (_: ParseException) {
         null
     }
 }
+
+/** The hour of the day where the rider is that [weatherHourStart] gives the start of: 19 for "2026-12-05T20:00". */
+internal fun weatherHourOfDay(time: String?): Int? =
+    time?.substringAfter('T', "")?.take(2)?.toIntOrNull()?.let { (it + 23) % 24 }
 
 private fun JSONObject.weatherNumber(name: String): Double? =
     if (isNull(name)) null else optDouble(name).takeIf { !it.isNaN() }

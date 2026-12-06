@@ -22,11 +22,14 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlin.math.cos
 import kotlin.math.min
@@ -44,9 +47,15 @@ enum class Glyph {
 
 @Composable
 fun GlyphIcon(glyph: Glyph, tint: Color, modifier: Modifier = Modifier) {
+    // Back and forward follow the reading direction, so a right-to-left language turns them round,
+    // as it does the screens they sit on. Music's previous and next stay as they are, like a tape's.
+    val mirrored = (glyph == Glyph.Back || glyph == Glyph.Forward) &&
+        LocalLayoutDirection.current == LayoutDirection.Rtl
     Canvas(modifier) {
         val s = min(size.width, size.height)
-        translate((size.width - s) / 2f, (size.height - s) / 2f) { drawGlyph(glyph, tint, s) }
+        scale(scaleX = if (mirrored) -1f else 1f, scaleY = 1f) {
+            translate((size.width - s) / 2f, (size.height - s) / 2f) { drawGlyph(glyph, tint, s) }
+        }
     }
 }
 

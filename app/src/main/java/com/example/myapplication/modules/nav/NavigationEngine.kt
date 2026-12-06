@@ -115,6 +115,28 @@ internal class NavigationEngine(private val services: RideServices) : RouteSourc
         services.overlay.show { SearchPage(services, engine) }
     }
 
+    /**
+     * Takes the rider to what another app shared. A position in the text starts the route
+     * straight away, as picking a search result does; anything else (a short link to follow,
+     * a name to look up, or nothing usable) opens the search page to deal with it.
+     */
+    fun openShared(text: String) {
+        val found = readSharedPlace(text)
+        if (found is SharedPlace.At) {
+            go(found)
+            services.overlay.dismiss()
+            return
+        }
+        val engine = this
+        val request = SharedRequest(found)
+        services.overlay.show { SearchPage(services, engine, request) }
+    }
+
+    /** Starts the route to a shared spot. One without a name is treated like a pin dropped on the map. */
+    fun go(spot: SharedPlace.At) {
+        if (spot.label != null) navigateTo(Place(spot.label, null, spot.point)) else navigateTo(spot.point, null)
+    }
+
     // ------------------------------------------------- for the module's own UI
 
     fun navigateTo(place: Place) {
@@ -136,6 +158,17 @@ internal class NavigationEngine(private val services: RideServices) : RouteSourc
     fun clearRecents() {
         _recents.value = emptyList()
         store.saveRecents(emptyList())
+    }
+
+    /**
+     * Works out where a shared short link leads: a spot, or failing that the place's name
+     * (from the link, or the words shared with it) to search for.
+     */
+    suspend fun resolve(link: SharedPlace.ShortLink): SharedPlace {
+        val full = NavApi.followLink(link.url) ?: return link.name?.let { SharedPlace.Named(it) } ?: SharedPlace.Unusable
+        readLink(full)?.let { return if (it.label == null && link.name != null) it.copy(label = link.name) else it }
+        val name = link.name ?: nameInLink(full)
+        return if (name != null) SharedPlace.Named(name) else SharedPlace.Unusable
     }
 
     /** Looks up places for the search page. Throws when the search service can't be reached. */
@@ -278,8 +311,15 @@ internal class NavigationEngine(private val services: RideServices) : RouteSourc
         val speed = fix.speedMps?.takeIf { it.isFinite() }?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
         val offLimit = max(OFF_ROUTE_M, 2.0 * accuracy)
         val match = matcher.match(fix.point, speed, seconds, offLimit)
+        val nearTarget = _destination.value?.let { distanceMeters(fix.point, it) <= ARRIVE_M } == true
 
         if (match.offM > offLimit) {
+            // Off the line but at the destination itself: the rider came in another way, or turned
+            // off the road into it. Left running, the route would "reroute" back here once they ride on.
+            if (nearTarget && accuracy <= TRUSTED_ACCURACY_M) {
+                arrive()
+                return
+            }
             // A vague reading far from the line proves nothing; a sharp one counts.
             if (accuracy <= TRUSTED_ACCURACY_M) offRouteFixes++
             val waited = SystemClock.elapsedRealtime() - lastRouteRequestAt
@@ -303,7 +343,6 @@ internal class NavigationEngine(private val services: RideServices) : RouteSourc
 
         val along = match.alongM
         val remainingM = (route.lengthM - along).coerceAtLeast(0.0)
-        val nearTarget = _destination.value?.let { distanceMeters(fix.point, it) <= ARRIVE_M } == true
         if (remainingM <= ARRIVE_M || (nearTarget && remainingM <= ARRIVE_STRETCH_M)) {
             arrive()
             return
@@ -368,7 +407,7 @@ internal class NavigationEngine(private val services: RideServices) : RouteSourc
             }
             return
         }
-        val earlyAt = (EARLY_CALL_S * pace).coerceIn(EARLY_CALL_MIN_M, EARLY_CALL_MAX_M)
+        val earlyAt = (EARLY_CALL_S * pace).coerceIn(EARLY_CALL_FLOOR_M, EARLY_CALL_MAX_M)
         // Skipped when the final call would follow within a few seconds anyway.
         if (distanceM <= earlyAt && distanceM >= EARLY_CALL_MIN_M && distanceM >= 2 * finalAt && earlyCallsMade.add(next.index)) {
             val what = next.spokenEarly ?: next.spokenNow ?: next.instruction
@@ -447,6 +486,13 @@ internal class NavigationEngine(private val services: RideServices) : RouteSourc
         private const val FINAL_CALL_MIN_M = 35.0
         private const val EARLY_CALL_S = 25.0
         private const val EARLY_CALL_MIN_M = 150.0
+
+        /**
+         * The early call is due from this far out at the least. It has to be clearly more than
+         * [EARLY_CALL_MIN_M]: below about 22 km/h, 25 seconds of riding is under 150 m, and with both
+         * limits at 150 m the call was only due at exactly 150 m, which no reading ever lands on.
+         */
+        private const val EARLY_CALL_FLOOR_M = 200.0
         private const val EARLY_CALL_MAX_M = 1_500.0
         private const val LONG_STRETCH_M = 1_500.0
 

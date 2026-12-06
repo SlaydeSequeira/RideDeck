@@ -3,6 +3,7 @@ package com.example.myapplication.layout
 import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.setValue
 import androidx.core.content.edit
 import com.example.myapplication.modules.ModuleKind
@@ -246,7 +247,28 @@ class LayoutStore(context: Context) {
 
     private fun persist() {
         val array = JSONArray()
-        for (layout in layouts) {
+        for (layout in layouts) array.put(toJson(layout))
+        prefs.edit { putString(KEY_LAYOUTS, array.toString()) }
+    }
+
+    private fun load(): List<RideLayout> = runCatching {
+        val array = JSONArray(prefs.getString(KEY_LAYOUTS, null) ?: "[]")
+        (0 until array.length()).mapNotNull { index -> array.optJSONObject(index)?.let { parse(it) } }
+    }.getOrDefault(emptyList())
+
+    companion object {
+        const val CLASSIC_ID = "classic"
+        private const val DEFAULT_NAME = "My layout"
+        private const val KEY_LAYOUTS = "layouts"
+        private const val KEY_ACTIVE = "active"
+
+        /** [layout] written out the way the store keeps it. */
+        internal fun encode(layout: RideLayout): String = toJson(layout).toString()
+
+        /** A layout read back from what [encode] wrote, or null when it can't be read. */
+        internal fun decode(text: String): RideLayout? = runCatching { parse(JSONObject(text)) }.getOrNull()
+
+        private fun toJson(layout: RideLayout): JSONObject {
             val tiles = JSONArray()
             for (p in layout.placements) {
                 tiles.put(
@@ -258,51 +280,46 @@ class LayoutStore(context: Context) {
                         .put("rows", p.rows),
                 )
             }
-            array.put(
-                JSONObject()
-                    .put("id", layout.id)
-                    .put("name", layout.name)
-                    .put("landscape", layout.landscape)
-                    .put("tiles", tiles),
-            )
+            return JSONObject()
+                .put("id", layout.id)
+                .put("name", layout.name)
+                .put("landscape", layout.landscape)
+                .put("tiles", tiles)
         }
-        prefs.edit { putString(KEY_LAYOUTS, array.toString()) }
-    }
 
-    private fun load(): List<RideLayout> = runCatching {
-        val array = JSONArray(prefs.getString(KEY_LAYOUTS, null) ?: "[]")
-        (0 until array.length()).mapNotNull { index -> array.optJSONObject(index)?.let(::parse) }
-    }.getOrDefault(emptyList())
-
-    private fun parse(json: JSONObject): RideLayout? {
-        val id = json.optString("id").ifEmpty { return null }
-        val landscape = json.optBoolean("landscape")
-        val columns = if (landscape) GRID_LONG else GRID_SHORT
-        val rows = if (landscape) GRID_SHORT else GRID_LONG
-        val tiles = json.optJSONArray("tiles") ?: JSONArray()
-        val seen = HashSet<ModuleKind>()
-        val placements = (0 until tiles.length()).mapNotNull { index ->
-            val tile = tiles.optJSONObject(index) ?: return@mapNotNull null
-            // A module this version doesn't know (saved by a newer one) is skipped, not fatal.
-            val kind = ModuleKind.entries.firstOrNull { it.name == tile.optString("kind") } ?: return@mapNotNull null
-            if (!seen.add(kind)) return@mapNotNull null
-            val cols = tile.optInt("cols", kind.defaultCols).coerceIn(kind.minCols, columns)
-            val rowSpan = tile.optInt("rows", kind.defaultRows).coerceIn(kind.minRows, rows)
-            Placement(
-                kind = kind,
-                col = tile.optInt("col").coerceIn(0, columns - cols),
-                row = tile.optInt("row").coerceIn(0, rows - rowSpan),
-                cols = cols,
-                rows = rowSpan,
-            )
+        private fun parse(json: JSONObject): RideLayout? {
+            val id = json.optString("id").ifEmpty { return null }
+            val landscape = json.optBoolean("landscape")
+            val columns = if (landscape) GRID_LONG else GRID_SHORT
+            val rows = if (landscape) GRID_SHORT else GRID_LONG
+            val tiles = json.optJSONArray("tiles") ?: JSONArray()
+            val seen = HashSet<ModuleKind>()
+            val placements = (0 until tiles.length()).mapNotNull { index ->
+                val tile = tiles.optJSONObject(index) ?: return@mapNotNull null
+                // A module this version doesn't know (saved by a newer one) is skipped, not fatal.
+                val kind = ModuleKind.entries.firstOrNull { it.name == tile.optString("kind") } ?: return@mapNotNull null
+                if (!seen.add(kind)) return@mapNotNull null
+                val cols = tile.optInt("cols", kind.defaultCols).coerceIn(kind.minCols, columns)
+                val rowSpan = tile.optInt("rows", kind.defaultRows).coerceIn(kind.minRows, rows)
+                Placement(
+                    kind = kind,
+                    col = tile.optInt("col").coerceIn(0, columns - cols),
+                    row = tile.optInt("row").coerceIn(0, rows - rowSpan),
+                    cols = cols,
+                    rows = rowSpan,
+                )
+            }
+            return RideLayout(id, json.optString("name").ifEmpty { DEFAULT_NAME }, landscape, placements)
         }
-        return RideLayout(id, json.optString("name").ifEmpty { DEFAULT_NAME }, landscape, placements)
-    }
-
-    companion object {
-        const val CLASSIC_ID = "classic"
-        private const val DEFAULT_NAME = "My layout"
-        private const val KEY_LAYOUTS = "layouts"
-        private const val KEY_ACTIVE = "active"
     }
 }
+
+/**
+ * Keeps a layout that is open in the editor, or none, when Android closes the
+ * app in the background: on the way back the editor opens again on it, instead
+ * of the rider's unsaved arranging being lost. Use with rememberSaveable.
+ */
+val RideLayoutSaver: Saver<RideLayout?, String> = Saver(
+    save = { layout -> layout?.let { LayoutStore.encode(it) } },
+    restore = { text -> LayoutStore.decode(text) },
+)

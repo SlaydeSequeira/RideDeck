@@ -6,9 +6,12 @@ import com.example.myapplication.core.Vehicle
 import com.example.myapplication.core.angleDifference
 import com.example.myapplication.core.bearingDegrees
 import com.example.myapplication.core.decodePolyline
+import com.example.myapplication.core.distanceMeters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -17,6 +20,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.Locale
@@ -46,6 +50,14 @@ internal object NavApi {
     private const val READ_TIMEOUT_MS = 15_000
 
     private const val NO_ROUTE = "No route between these places."
+
+    private const val MAX_RESULTS = 10
+    private const val SAME_PLACE_M = 50.0
+    private val SETTLEMENTS = setOf("city", "county", "state", "country")
+
+    // Following a short link: a few quick hops at most.
+    private const val MAX_HOPS = 5
+    private const val LINK_TIMEOUT_MS = 6_000
 
     // Valhalla's numbering of instruction types.
     private const val TYPE_ROUNDABOUT_ENTER = 26
@@ -113,15 +125,47 @@ internal object NavApi {
      * Looks up places matching [query]. [near] makes nearby matches come first;
      * only a rounded version of it (about a kilometre) leaves the phone.
      *
+     * With a position, two requests go out at once. Photon ranks partly by how
+     * well known a place is, so on its usual settings a small shop round the
+     * corner loses to namesakes hundreds of kilometres away. The first request
+     * all but ignores fame and keeps to about 2 km round the rider, fading out
+     * over some 25 km; the second uses Photon's usual settings, so that a town
+     * typed by name ("Hamburg" from Berlin) still comes first instead of being
+     * crowded out by nearby "Hamburger ..." streets.
+     *
      * @throws IOException when the search service can't be reached or refuses.
      */
     suspend fun search(query: String, near: GeoPoint?): List<Place> {
         typedCoordinates(query)?.let { return listOf(it) }
+        if (near == null) return searchPhoton(query, null, nearby = false).map { it.place }
+        return coroutineScope {
+            val close = async { searchPhoton(query, near, nearby = true) }
+            val known = async { searchPhoton(query, near, nearby = false) }
+            mergeResults(close.await(), known.await())
+        }
+    }
+
+    /** Nearby matches first; a town or region that is the best known match goes above them. */
+    private fun mergeResults(close: List<Found>, known: List<Found>): List<Place> {
+        val town = known.firstOrNull()?.takeIf { it.settlement }
+        val all = listOfNotNull(town) + close + known
+        val places = ArrayList<Place>()
+        for (found in all) {
+            val place = found.place
+            if (places.none { it.name == place.name && distanceMeters(it.point, place.point) < SAME_PLACE_M }) places += place
+            if (places.size == MAX_RESULTS) break
+        }
+        return places
+    }
+
+    private suspend fun searchPhoton(query: String, near: GeoPoint?, nearby: Boolean): List<Found> {
         val url = buildString {
             append(SEARCH_URL).append("?q=").append(URLEncoder.encode(query, "UTF-8")).append("&limit=8&lang=en")
             if (near != null) {
                 append("&lat=").append(String.format(Locale.US, "%.2f", near.lat))
                 append("&lon=").append(String.format(Locale.US, "%.2f", near.lon))
+                // zoom 14: full weight within about 2.3 km, half at about 26 km. Fame counts for a tenth.
+                if (nearby) append("&zoom=14&location_bias_scale=0.1")
             }
         }
         val answer = http(url, null)
@@ -131,6 +175,41 @@ internal object NavApi {
         } catch (e: Exception) {
             throw IOException("Place search sent an unreadable answer", e)
         }
+    }
+
+    /**
+     * Where a short Google Maps link ("maps.app.goo.gl/...") leads. The
+     * redirects are followed one at a time, and only as far as Google's own
+     * addresses, so the full link can be read for the place's position or name.
+     * Returns the last address reached, or null when the link couldn't be followed.
+     */
+    suspend fun followLink(link: String): String? = withContext(Dispatchers.IO) {
+        var current = link
+        repeat(MAX_HOPS) {
+            val next = runCatching {
+                val connection = URL(current).openConnection() as HttpURLConnection
+                try {
+                    connection.instanceFollowRedirects = false
+                    connection.connectTimeout = LINK_TIMEOUT_MS
+                    connection.readTimeout = LINK_TIMEOUT_MS
+                    connection.setRequestProperty("User-Agent", USER_AGENT)
+                    if (connection.responseCode !in 300..399) return@withContext current
+                    connection.getHeaderField("Location")
+                } finally {
+                    connection.disconnect()
+                }
+            }.getOrNull() ?: return@withContext if (current == link) null else current
+            var target = URL(URL(current), next).toString()
+            // Europe gets Google's cookie question first; the real address rides along in "continue".
+            if (target.contains("consent.google.", ignoreCase = true)) {
+                target = Regex("""[?&]continue=([^&]+)""").find(target)?.groupValues?.get(1)
+                    ?.let { URLDecoder.decode(it, "UTF-8") } ?: return@withContext current
+            }
+            // Read as soon as the address says where; no need to load Google Maps itself.
+            if (readLink(target) != null) return@withContext target
+            current = target
+        }
+        current
     }
 
     /**
@@ -152,7 +231,7 @@ internal object NavApi {
         val answer = http(url, null)
         if (answer.code !in 200..299) throw SearchRefused(answer.code)
         return try {
-            parsePlaces(answer.body)
+            parsePlaces(answer.body).map { it.place }
         } catch (e: Exception) {
             throw IOException("Place search sent an unreadable answer", e)
         }
@@ -294,9 +373,12 @@ internal object NavApi {
 
     // ------------------------------------------------------------------ Photon
 
-    private fun parsePlaces(body: String): List<Place> {
+    /** A search result, and whether it is a whole town, county, state or country rather than a spot in one. */
+    private class Found(val place: Place, val settlement: Boolean)
+
+    private fun parsePlaces(body: String): List<Found> {
         val features = JSONObject(body).optJSONArray("features") ?: return emptyList()
-        val places = ArrayList<Place>()
+        val places = ArrayList<Found>()
         for (i in 0 until features.length()) {
             val feature = features.optJSONObject(i) ?: continue
             val coordinates = feature.optJSONObject("geometry")?.optJSONArray("coordinates") ?: continue
@@ -318,7 +400,8 @@ internal object NavApi {
                 .takeIf { it.isNotEmpty() }
 
             val place = Place(name, detail, GeoPoint(lat, lon))
-            if (places.none { it.name == place.name && it.detail == place.detail }) places += place
+            val settlement = properties.text("type") in SETTLEMENTS
+            if (places.none { it.place.name == place.name && it.place.detail == place.detail }) places += Found(place, settlement)
         }
         return places
     }

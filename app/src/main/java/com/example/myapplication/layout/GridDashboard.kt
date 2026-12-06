@@ -43,9 +43,11 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -127,8 +129,10 @@ fun GridDashboard(layout: RideLayout, services: RideServices, modifier: Modifier
         if (!turned && !waitedForTurn) return@BoxWithConstraints
 
         if (layout.placements.isEmpty()) {
+            // The settings button sits at the top end, which is the left in right-to-left languages.
+            val corner = if (LocalLayoutDirection.current == LayoutDirection.Rtl) "top left" else "top right"
             Text(
-                "This layout is empty.\nOpen settings (top right) and choose Edit to add modules.",
+                "This layout is empty.\nOpen settings ($corner) and choose Edit to add modules.",
                 color = RideColors.Muted,
                 fontSize = 16.sp,
                 lineHeight = 22.sp,

@@ -13,7 +13,8 @@ import com.example.myapplication.core.RouteSource
  *   VoiceGuide.kt        spoken instructions
  *   NavStore.kt          recent destinations and the voice switch
  *   NavigationModule.kt  the dashboard tile
- *   SearchPage.kt        the full-screen "Where to?" page
+ *   SearchPage.kt        the full-screen "Where to?" page, and "Choose on map"
+ *   SharedPlace.kt       reading places shared from other apps (Google Maps, WhatsApp, geo: links)
  *   TurnArrow.kt         the arrow drawings
  */
 
@@ -26,3 +27,12 @@ fun createNavigation(services: RideServices): RouteSource = navigationEngine(ser
 /** The one engine behind both the [RouteSource] the map reads and the navigation tile. */
 internal fun navigationEngine(services: RideServices): NavigationEngine =
     services.service { NavigationEngine(services) }
+
+/**
+ * Takes the rider to a place another app shared with RideDeck, or to a map
+ * link opened with it. [text] is the shared text or the link.
+ */
+fun openSharedPlace(services: RideServices, text: String) {
+    services.navigation // makes sure the app-wide set-up has run
+    navigationEngine(services).openShared(text)
+}

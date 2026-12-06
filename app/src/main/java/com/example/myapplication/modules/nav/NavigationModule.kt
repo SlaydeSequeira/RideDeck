@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -39,7 +40,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,6 +55,7 @@ import com.example.myapplication.core.Quantity
 import com.example.myapplication.core.RideServices
 import com.example.myapplication.core.UnitSystem
 import com.example.myapplication.core.distance
+import com.example.myapplication.modules.DetailLine
 import com.example.myapplication.modules.FitText
 import com.example.myapplication.modules.ModuleLabel
 import com.example.myapplication.modules.openLocationSettings
@@ -63,6 +67,7 @@ import com.example.myapplication.ui.RideFonts
 import com.example.myapplication.ui.RoundButton
 import kotlinx.coroutines.delay
 import java.util.Date
+import java.util.TimeZone
 import kotlin.math.ceil
 
 // Below this height the tile is a strip: the classic layout shows it like that across the top of the map.
@@ -79,6 +84,18 @@ private val TWO_LINE_HEADLINE_FROM = 240.dp
 
 /** From this height a wide tile stacks its two 48 dp buttons, padding included. */
 private val WIDE_BUTTONS_STACK_FROM = 128.dp
+
+/** Narrower than this, a strip keeps its end button but gives the voice button's room to the distance. */
+private val BANNER_VOICE_FROM = 280.dp
+
+/** What a strip always keeps for the distance and the street, beside the arrow and the buttons. */
+private val BANNER_WORDS_MIN = 64.dp
+
+/** Narrower than this, words with two buttons beside them are left too little room to be read. */
+private val TWO_BUTTONS_BESIDE_FROM = 440.dp
+
+/** The round "!" shown with a problem. */
+private val ALERT_BADGE = 32.dp
 
 private val RECENT_ROW = 48.dp
 private val LATER_ROW = 40.dp
@@ -126,10 +143,10 @@ fun NavigationModule(services: RideServices, modifier: Modifier = Modifier) {
         ) { shown ->
             when (shown) {
                 Phase.IDLE -> IdleView(engine, shape, height)
-                Phase.FINDING -> FindingView(services, engine, shape)
+                Phase.FINDING -> FindingView(services, engine, shape, width, height)
                 Phase.GUIDING -> GuidingView(services, engine, shape, width, height)
-                Phase.ARRIVED -> ArrivedView(engine, shape)
-                Phase.FAILED -> FailedView(engine, shape)
+                Phase.ARRIVED -> ArrivedView(engine, shape, width, height)
+                Phase.FAILED -> FailedView(engine, shape, width, height)
             }
         }
     }
@@ -205,7 +222,7 @@ private fun IdleView(engine: NavigationEngine, shape: TileShape, height: Dp) {
 // ------------------------------------------- finding, arrived, failed
 
 @Composable
-private fun FindingView(services: RideServices, engine: NavigationEngine, shape: TileShape) {
+private fun FindingView(services: RideServices, engine: NavigationEngine, shape: TileShape, width: Dp, height: Dp) {
     val state by engine.state.collectAsStateWithLifecycle()
     val name by engine.destinationName.collectAsStateWithLifecycle()
     val granted by services.location.permissionGranted.collectAsStateWithLifecycle()
@@ -227,6 +244,8 @@ private fun FindingView(services: RideServices, engine: NavigationEngine, shape:
     val blocked = blocker != null
     StatusLayout(
         shape = shape,
+        width = width,
+        height = height,
         leading = {
             if (blocked) {
                 AlertBadge()
@@ -245,6 +264,7 @@ private fun FindingView(services: RideServices, engine: NavigationEngine, shape:
             else -> "Finding a route…"
         },
         subtitle = "to $name",
+        twoButtons = blocked,
         actions = {
             if (blocker != null) {
                 NavPill(if (granted && !locationOn) "Turn on" else "Allow", onClick = blocker.second)
@@ -255,10 +275,12 @@ private fun FindingView(services: RideServices, engine: NavigationEngine, shape:
 }
 
 @Composable
-private fun ArrivedView(engine: NavigationEngine, shape: TileShape) {
+private fun ArrivedView(engine: NavigationEngine, shape: TileShape, width: Dp, height: Dp) {
     val name by engine.destinationName.collectAsStateWithLifecycle()
     StatusLayout(
         shape = shape,
+        width = width,
+        height = height,
         leading = {
             Box(
                 Modifier.size(40.dp).clip(CircleShape).background(RideColors.Good.copy(alpha = 0.18f)),
@@ -274,7 +296,7 @@ private fun ArrivedView(engine: NavigationEngine, shape: TileShape) {
 }
 
 @Composable
-private fun FailedView(engine: NavigationEngine, shape: TileShape) {
+private fun FailedView(engine: NavigationEngine, shape: TileShape, width: Dp, height: Dp) {
     val state by engine.state.collectAsStateWithLifecycle()
     // Remembered, because the state has already moved on while this view fades out.
     var message by remember { mutableStateOf("") }
@@ -283,10 +305,13 @@ private fun FailedView(engine: NavigationEngine, shape: TileShape) {
 
     StatusLayout(
         shape = shape,
+        width = width,
+        height = height,
         // A small tile needs its whole width for the message.
         leading = { if (shape != TileShape.COMPACT) AlertBadge() },
         title = current ?: message,
         subtitle = null,
+        twoButtons = true,
         actions = {
             NavPill("Try again", onClick = engine::retry)
             RoundButton(Glyph.Close, "Close", engine::stopNavigation, size = 48.dp)
@@ -297,17 +322,37 @@ private fun FailedView(engine: NavigationEngine, shape: TileShape) {
 /**
  * The frame shared by every state that isn't live guidance: something to
  * look at, one or two lines of text, and buttons. The buttons sit low in a
- * tile so that they stay out of its top-right corner.
+ * tile so that they stay out of its top-right corner. [twoButtons] says the
+ * actions are a text button and a round one, too wide to sit beside the
+ * words in a strip of ordinary width.
  */
 @Composable
 private fun StatusLayout(
     shape: TileShape,
+    width: Dp,
+    height: Dp,
     leading: @Composable () -> Unit,
     title: String,
     subtitle: String?,
+    twoButtons: Boolean = false,
     actions: @Composable RowScope.() -> Unit,
 ) {
     val pad = paddingFor(shape)
+    // Lines of words grow with the phone's font size setting, so their room is worked out in sp.
+    val density = LocalDensity.current
+    val titleLine = with(density) { (if (shape == TileShape.TALL) 23.sp else 20.sp).toDp() }
+    // The second line needs the height of its letters; the empty space under them may be cut.
+    val bothLines = titleLine + 2.dp + with(density) { 20.sp.toDp() }
+    // The height left for words above a row of 48 dp buttons.
+    val above = height - pad * 2 - 56.dp
+    // Beside two buttons the words of a 300 dp strip got a sliver ("No / inte…"), so such a strip puts
+    // its buttons underneath them, as a small tile does, whenever a line of words still fits above.
+    val restacked = twoButtons && (shape == TileShape.BANNER || shape == TileShape.WIDE) &&
+        width < TWO_BUTTONS_BESIDE_FROM && above >= titleLine
+    val stacked = restacked || shape == TileShape.COMPACT || shape == TileShape.TALL
+    // Above its buttons a low tile has room for one line: a second one would be shown cut in half.
+    val roomy = !stacked || above >= bothLines
+    val shownSubtitle = subtitle.takeIf { roomy }
     val text: @Composable (Modifier) -> Unit = { textModifier ->
         Column(textModifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
@@ -316,15 +361,15 @@ private fun StatusLayout(
                 fontSize = if (shape == TileShape.TALL) 18.sp else 16.sp,
                 lineHeight = if (shape == TileShape.TALL) 23.sp else 20.sp,
                 fontWeight = FontWeight.SemiBold,
-                maxLines = if (subtitle == null) 2 else 1,
+                maxLines = if (shownSubtitle == null) 2 else 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (subtitle != null) {
-                Text(subtitle, color = RideColors.Muted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (shownSubtitle != null) {
+                Text(shownSubtitle, color = RideColors.Muted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
-    if (shape == TileShape.BANNER || shape == TileShape.WIDE) {
+    if (!stacked) {
         Row(
             Modifier.fillMaxSize().padding(pad),
             verticalAlignment = Alignment.CenterVertically,
@@ -346,7 +391,8 @@ private fun StatusLayout(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                leading()
+                // A strip lower than the warning badge would squash it flat.
+                if (!restacked || above >= ALERT_BADGE) leading()
                 text(Modifier.weight(1f))
             }
             Row(
@@ -361,7 +407,7 @@ private fun StatusLayout(
 
 @Composable
 private fun AlertBadge() {
-    Box(Modifier.size(32.dp).clip(CircleShape).background(RideColors.Warn), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(ALERT_BADGE).clip(CircleShape).background(RideColors.Warn), contentAlignment = Alignment.Center) {
         Text("!", color = Color.Black, fontSize = 18.sp, fontWeight = FontWeight.Bold)
     }
 }
@@ -394,7 +440,10 @@ private fun GuidingView(services: RideServices, engine: NavigationEngine, shape:
 
     val units = services.settings.units
     val context = LocalContext.current
-    val clock = remember(context, DateFormat.is24HourFormat(context)) { DateFormat.getTimeFormat(context) }
+    // A formatter keeps the time zone it was made in. Riding into another time zone (or the phone's
+    // zone being changed) mid-route would otherwise show the arrival in the old zone's time.
+    val zone = TimeZone.getDefault().id
+    val clock = remember(context, DateFormat.is24HourFormat(context), zone) { DateFormat.getTimeFormat(context) }
     val view = GuidanceText(
         distance = units.distance(live.distanceToNextM),
         headline = headline(live.next, name),
@@ -407,7 +456,7 @@ private fun GuidingView(services: RideServices, engine: NavigationEngine, shape:
 
     Box(Modifier.fillMaxSize()) {
         when (shape) {
-            TileShape.BANNER -> BannerGuidance(engine, live, view, height)
+            TileShape.BANNER -> BannerGuidance(engine, live, view, width, height)
             TileShape.WIDE -> WideGuidance(engine, live, view, width, height)
             TileShape.COMPACT -> CompactGuidance(engine, live, view, height)
             TileShape.TALL -> TallGuidance(engine, live, view, units, name, width, height)
@@ -431,18 +480,26 @@ private class GuidanceText(
 
 /** A strip: arrow, distance over street name, buttons. */
 @Composable
-private fun BannerGuidance(engine: NavigationEngine, live: Guidance, view: GuidanceText, height: Dp) {
+private fun BannerGuidance(engine: NavigationEngine, live: Guidance, view: GuidanceText, width: Dp, height: Dp) {
+    // In a strip under about 250 dp wide (a 3 x 1 tile, or a 3 x 2 one in a landscape layout on a
+    // small phone) the arrow and both buttons left the distance a sliver or nothing, and squashed the
+    // end button. Ending the route can't be left out, so the voice button gives way first, then the
+    // arrow shrinks.
+    val withVoice = width >= BANNER_VOICE_FROM
+    val buttons = if (withVoice) 108.dp else 54.dp // 44 dp each, with the gap before each
+    // 34 dp: the padding at both ends and the gap after the arrow.
+    val arrow = minOf(height - 20.dp, width - 34.dp - buttons - BANNER_WORDS_MIN).coerceIn(36.dp, 72.dp)
     Row(
         Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Arrow(live.next, Modifier.size((height - 20.dp).coerceIn(36.dp, 72.dp)))
+        Arrow(live.next, Modifier.size(arrow))
         Column(Modifier.weight(1f).fillMaxHeight()) {
             DistanceReadout(view.distance, Modifier.weight(1f).fillMaxWidth(), unitSize = 16.sp)
             Headline(view, fontSize = 15.sp)
         }
-        MuteButton(engine, 44.dp)
+        if (withVoice) MuteButton(engine, 44.dp)
         EndButton(engine, 44.dp)
     }
 }
@@ -492,18 +549,20 @@ private fun WideGuidance(engine: NavigationEngine, live: Guidance, view: Guidanc
 /** What is left of the trip, "1.6 mi · 10:01", or the rerouting note in its place. */
 @Composable
 private fun TripLine(view: GuidanceText) {
-    Text(
-        if (view.rerouting) "Rerouting…" else "${view.left} · ${view.arrival}",
-        color = if (view.rerouting) RideColors.Warn else RideColors.Muted,
-        fontSize = 13.sp,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-    )
+    if (view.rerouting) {
+        Text("Rerouting…", color = RideColors.Warn, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    } else {
+        // Where the arrival time doesn't fit whole it is left out, rather than cut to "12.3 km · 1…".
+        DetailLine(listOf(view.left, view.arrival), stack = false)
+    }
 }
 
 /** The smallest tile: arrow and distance on top, arrival time and buttons below. */
 @Composable
 private fun CompactGuidance(engine: NavigationEngine, live: Guidance, view: GuidanceText, height: Dp) {
+    // The arrival time is a caption over a figure, two 24 sp lines, and may lose the empty space
+    // under the figure: 44 dp at the usual font size. Held at 44 dp, a large font cut it in half.
+    val bottomRow = maxOf(44.dp, with(LocalDensity.current) { 24.sp.toDp() } * 2 - 4.dp)
     Column(Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             Modifier.weight(1f).fillMaxWidth(),
@@ -517,7 +576,7 @@ private fun CompactGuidance(engine: NavigationEngine, live: Guidance, view: Guid
             }
         }
         Row(
-            Modifier.fillMaxWidth().height(44.dp),
+            Modifier.fillMaxWidth().height(bottomRow),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -543,8 +602,12 @@ private fun TallGuidance(
     val pad = 12.dp
     val arrow = minOf(width * 0.34f, 128.dp, (height - 150.dp).coerceAtLeast(56.dp))
     val headlineLines = if (height >= TWO_LINE_HEADLINE_FROM) 2 else 1
-    val headlineHeight = (if (roomy) 27.dp else 22.dp) * headlineLines
-    val footerHeight = if (roomy) 48.dp else 98.dp
+    // Lines of words grow with the phone's font size setting, so their room is worked out in sp:
+    // counted in dp, a large font let the upcoming turns run over the figures at the bottom.
+    val density = LocalDensity.current
+    val headlineHeight = with(density) { (if (roomy) 27.sp else 22.sp).toDp() } * headlineLines
+    val statHeight = with(density) { 24.sp.toDp() } * 2 // a caption over a figure
+    val footerHeight = if (roomy) maxOf(statHeight, 48.dp) else statHeight + 50.dp
     // Whatever height is left over shows upcoming turns, as many as fit whole.
     val spare = height - pad * 2 - arrow - headlineHeight - footerHeight - 34.dp
     val laterRows = (spare / LATER_ROW).toInt().coerceIn(0, live.later.size)
@@ -592,10 +655,14 @@ private fun TallGuidance(
 
         if (roomy) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-                Stat("Arrive", view.arrival)
-                Stat("Left", view.left)
-                Stat("Time", view.duration)
-                Spacer(Modifier.weight(1f))
+                // The three figures need about 356 dp with the buttons. Measured first, they pushed the
+                // end button out of a tile 280 to 330 dp wide, leaving no way to end the route. Now the
+                // buttons keep their room and a figure that doesn't fit whole is left out.
+                WholeItemsRow(gap = 18.dp, modifier = Modifier.weight(1f)) {
+                    Stat("Arrive", view.arrival)
+                    Stat("Left", view.left)
+                    Stat("Time", view.duration)
+                }
                 MuteButton(engine, 48.dp)
                 EndButton(engine, 48.dp)
             }
@@ -668,13 +735,51 @@ private fun Stat(label: String, value: String, modifier: Modifier = Modifier) {
         Text(
             value,
             color = RideColors.OnSurface,
-            fontSize = 17.sp,
+            // Its usual size wherever it fits; smaller where it doesn't, such as a 12-hour arrival
+            // time ("10:05 PM") in a 3 x 2 tile on a 360 dp phone, which was cut to "10:0…".
+            autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = 17.sp, stepSize = 1.sp),
             fontFamily = RideFonts.Display,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            softWrap = false,
         )
     }
+}
+
+/**
+ * Its items in a row, [gap] apart: as many as fit whole, from the first. The
+ * rest are left out rather than squeezed or cut. The first is always shown.
+ */
+@Composable
+private fun WholeItemsRow(gap: Dp, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Layout(content, modifier) { measurables, constraints ->
+        val gapPx = gap.roundToPx()
+        val placeables = measurables.map { it.measure(constraints.copy(minWidth = 0, minHeight = 0)) }
+        val shown = placeables.take(wholeItemsThatFit(placeables.map { it.width }, gapPx, constraints.maxWidth))
+        val used = shown.sumOf { it.width } + gapPx * (shown.size - 1).coerceAtLeast(0)
+        val width = if (constraints.hasBoundedWidth) constraints.maxWidth else used.coerceAtLeast(constraints.minWidth)
+        val height = (shown.maxOfOrNull { it.height } ?: 0).coerceIn(constraints.minHeight, constraints.maxHeight)
+        layout(width, height) {
+            var x = 0
+            for (placeable in shown) {
+                placeable.placeRelative(x, (height - placeable.height) / 2)
+                x += placeable.width + gapPx
+            }
+        }
+    }
+}
+
+/** How many of [widths], from the first, fit in [room] with [gap] between them. Never none of a non-empty list. */
+internal fun wholeItemsThatFit(widths: List<Int>, gap: Int, room: Int): Int {
+    var used = 0
+    var count = 0
+    for (width in widths) {
+        val next = if (count == 0) width else used + gap + width
+        if (count > 0 && next > room) break
+        used = next
+        count++
+    }
+    return count
 }
 
 @Composable

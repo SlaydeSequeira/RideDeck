@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -25,9 +26,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.myapplication.core.RideServices
@@ -40,8 +43,10 @@ import com.example.myapplication.modules.ModuleMessage
 import com.example.myapplication.ui.RideColors
 import java.util.Calendar
 import java.util.Date
+import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** Lower than this, the tile is the countdown and its caption alone. */
@@ -67,13 +72,13 @@ private const val GLARE_FROM_MPS = 4.2
 private const val GLARE_ON_MS = 5_000L
 private const val GLARE_OFF_MS = 10_000L
 
-private enum class Glare(val word: String, val short: String, val sentence: String) {
+internal enum class Glare(val word: String, val short: String, val sentence: String) {
     AHEAD("Low sun ahead", "Ahead", "Low sun ahead. You may be dazzled."),
     BEHIND("Sun behind you", "Behind", "Low sun behind you. Drivers coming towards you are dazzled and may not see you."),
 }
 
 /** What the tile shows for one minute at one place. */
-private class DaylightView(
+internal class DaylightView(
     val caption: String,
     val value: String,
     val valueColor: Color,
@@ -93,8 +98,12 @@ fun DaylightModule(services: RideServices, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val tick by senseClock(30_000L)
-    // The rider's own 12 or 24 hour habit.
-    val clock = remember(configuration, tick / 600_000L) { DateFormat.getTimeFormat(context) }
+    // The rider's own 12 or 24 hour habit, in the phone's time zone. Changing either is no
+    // configuration change, and the zone changes by itself as the rider crosses into another,
+    // so both are keys: looked at only every ten minutes, times stayed in the old zone as long.
+    val clock = remember(configuration, DateFormat.is24HourFormat(context), TimeZone.getDefault().id) {
+        DateFormat.getTimeFormat(context)
+    }
     val glareFilter = remember { GlareFilter() }
 
     val fix = location.fix
@@ -116,7 +125,9 @@ fun DaylightModule(services: RideServices, modifier: Modifier = Modifier) {
     }
 
     // The day's curve, for the largest tiles; it changes with the date and the place, not the minute.
-    val curve = remember(lat, lon, minute / 60) { SunCurve(lat, lon) }
+    // Looked at every quarter of an hour rather than every hour, so that it starts the new day at
+    // midnight also where the clock is half or three quarters of an hour off UTC (India, Nepal).
+    val curve = remember(lat, lon, minute / 15) { SunCurve(lat, lon) }
 
     val live = location.signal == RideSignal.OK
     val speed = fix.speedMps ?: 0f
@@ -130,26 +141,38 @@ fun DaylightModule(services: RideServices, modifier: Modifier = Modifier) {
     val glare = glareFilter.update(candidate, fix.elapsedRealtimeMs)
     val spoken = listOfNotNull(view.spoken, glare?.sentence).joinToString(" ")
 
+    // The caption and the clock times under the reading take the room they need and the reading
+    // gets what is left, so a larger system font (up to 200% on Android 14) squeezed the countdown
+    // on a two-row tile to a clipped sliver. Text here never grows past the size the layout was
+    // made for (a smaller font setting still shrinks it).
+    val density = LocalDensity.current
+    val tileDensity = remember(density) { Density(density.density, min(density.fontScale, 1f)) }
     RideTile {
-        BoxWithConstraints(
-            modifier
-                .fillMaxSize()
-                .then(
-                    if (location.signal.needsRider) Modifier.clickable(role = Role.Button, onClick = location.resolve) else Modifier,
-                )
-                .clearAndSetSemantics { contentDescription = spoken },
-        ) {
-            when {
-                maxHeight < DAYLIGHT_ROWS_FROM -> DaylightStrip(view, glare)
-                maxHeight >= DAYLIGHT_CURVE_FROM_HEIGHT && maxWidth >= DAYLIGHT_CURVE_FROM_WIDTH ->
-                    DaylightPanel(view, glare, curve = curve)
-                else -> DaylightPanel(view, glare, curve = null)
+        CompositionLocalProvider(LocalDensity provides tileDensity) {
+            BoxWithConstraints(
+                modifier
+                    .fillMaxSize()
+                    .then(
+                        if (location.signal.needsRider) {
+                            Modifier.clickable(role = Role.Button, onClickLabel = location.signal.action, onClick = location.resolve)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .clearAndSetSemantics { contentDescription = spoken },
+            ) {
+                when {
+                    maxHeight < DAYLIGHT_ROWS_FROM -> DaylightStrip(view, glare)
+                    maxHeight >= DAYLIGHT_CURVE_FROM_HEIGHT && maxWidth >= DAYLIGHT_CURVE_FROM_WIDTH ->
+                        DaylightPanel(view, glare, curve = curve, nowMs = minute * 60_000L)
+                    else -> DaylightPanel(view, glare, curve = null, nowMs = minute * 60_000L)
+                }
             }
         }
     }
 }
 
-private fun daylightView(now: Long, lat: Double, lon: Double, time: (Long) -> String): DaylightView {
+internal fun daylightView(now: Long, lat: Double, lon: Double, time: (Long) -> String): DaylightView {
     val sun = Sun.position(now, lat, lon)
     fun next(deg: Double, rising: Boolean) = Sun.nextCrossing(now, lat, lon, deg, rising)
 
@@ -168,9 +191,13 @@ private fun daylightView(now: Long, lat: Double, lon: Double, time: (Long) -> St
     }
     if (sun.elevationDeg > Sun.CIVIL_DEG) {
         val rising = Sun.position(now + 5 * 60_000L, lat, lon).elevationDeg > sun.elevationDeg
-        if (!rising) {
-            val dark = next(Sun.CIVIL_DEG, rising = false) ?: now
-            val sunrise = next(Sun.SUNRISE_DEG, rising = true)
+        val sunrise = next(Sun.SUNRISE_DEG, rising = true)
+        // Dusk counts down to dark only when dark comes before the sun is back. Far north in summer
+        // the sun never gets 6° under the horizon, and that dusk said "Dark in 0 min" till midnight;
+        // in a polar winter the sun climbs into twilight and sinks again without rising, and that
+        // morning said "Sunrise in 0 min" with the time now as the sunrise.
+        val dark = next(Sun.CIVIL_DEG, rising = false)?.takeIf { sunrise == null || it < sunrise }
+        if (dark != null) {
             return DaylightView(
                 caption = "Dark in",
                 value = countdown(dark - now),
@@ -179,15 +206,18 @@ private fun daylightView(now: Long, lat: Double, lon: Double, time: (Long) -> St
                 spoken = "The sun has set. Dark in ${spokenDuration(dark - now)}.",
             )
         }
-        val sunrise = next(Sun.SUNRISE_DEG, rising = true) ?: now
-        val sunset = Sun.nextCrossing(sunrise, lat, lon, Sun.SUNRISE_DEG, rising = false)
-        return DaylightView(
-            caption = "Sunrise in",
-            value = countdown(sunrise - now),
-            valueColor = RideColors.OnSurface,
-            details = listOfNotNull("Sunrise ${time(sunrise)}", sunset?.let { "Sunset ${time(it)}" }),
-            spoken = "Dawn. Sunrise in ${spokenDuration(sunrise - now)}, at ${time(sunrise)}.",
-        )
+        if (sunrise != null) {
+            val sunset = Sun.nextCrossing(sunrise, lat, lon, Sun.SUNRISE_DEG, rising = false)
+            return DaylightView(
+                caption = "Sunrise in",
+                value = countdown(sunrise - now),
+                valueColor = RideColors.OnSurface,
+                details = listOfNotNull("Sunrise ${time(sunrise)}", sunset?.let { "Sunset ${time(it)}" }),
+                spoken = (if (rising) "Dawn." else "It won't get dark tonight.") +
+                    " Sunrise in ${spokenDuration(sunrise - now)}, at ${time(sunrise)}.",
+            )
+        }
+        // Twilight for days on end, close to a pole: told below as a day the sun doesn't rise.
     }
     val sunrise = next(Sun.SUNRISE_DEG, rising = true)
         ?: return DaylightView("Sun", "Down all day", RideColors.Muted, emptyList(), "The sun doesn't rise today.")
@@ -212,10 +242,11 @@ private fun spokenDuration(ms: Long): String {
     val minutes = ((ms + 59_999L) / 60_000L).coerceAtLeast(0L)
     val hours = minutes / 60
     val rest = minutes % 60
+    val restWords = if (rest == 1L) "1 minute" else "$rest minutes"
     return when {
-        hours == 0L -> "$rest minutes"
+        hours == 0L -> restWords
         rest == 0L -> if (hours == 1L) "1 hour" else "$hours hours"
-        else -> "${if (hours == 1L) "1 hour" else "$hours hours"} $rest minutes"
+        else -> "${if (hours == 1L) "1 hour" else "$hours hours"} $restWords"
     }
 }
 
@@ -230,7 +261,7 @@ private fun glareFor(sun: SunPosition, headingDeg: Double): Glare? {
 }
 
 /** Shows a glare warning only once it has held for a few seconds, so a bend in the road doesn't flash it. */
-private class GlareFilter {
+internal class GlareFilter {
     private var shown: Glare? = null
     private var pending: Glare? = null
     private var pendingSince = 0L
@@ -242,7 +273,10 @@ private class GlareFilter {
 
     fun update(candidate: Glare?, timeMs: Long): Glare? {
         if (candidate == shown) {
+            // Its start time goes too: kept, a later change counted from this old start and
+            // skipped its wait, so after one short bend the warning went out at every next one.
             pending = null
+            pendingSince = 0L
             return shown
         }
         if (candidate != pending || pendingSince == 0L) {
@@ -273,7 +307,7 @@ private fun DaylightStrip(view: DaylightView, glare: Glare?) {
 }
 
 @Composable
-private fun DaylightPanel(view: DaylightView, glare: Glare?, curve: SunCurve?) {
+private fun DaylightPanel(view: DaylightView, glare: Glare?, curve: SunCurve?, nowMs: Long) {
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             ModuleLabel(view.caption, Modifier.weight(1f))
@@ -289,7 +323,7 @@ private fun DaylightPanel(view: DaylightView, glare: Glare?, curve: SunCurve?) {
         DetailLine(view.details, Modifier.fillMaxWidth())
         if (curve != null) {
             Spacer(Modifier.height(8.dp))
-            SunCurveView(curve, Modifier.fillMaxWidth().weight(1f))
+            SunCurveView(curve, nowMs, Modifier.fillMaxWidth().weight(1f))
         }
     }
 }
@@ -318,11 +352,12 @@ private class SunCurve(lat: Double, lon: Double) {
 
 /**
  * The day drawn as the sun's path: above the horizon line in amber, below it
- * faint, with a dot for now. Shows at a glance how much of the day is left.
+ * faint, with a dot for now ([nowMs]). Shows at a glance how much of the day is left.
+ * The time comes in from outside: read in here, it stood still for as long as
+ * Compose skipped this unchanged curve, so a parked bike's dot lagged up to an hour.
  */
 @Composable
-private fun SunCurveView(curve: SunCurve, modifier: Modifier) {
-    val now = System.currentTimeMillis()
+private fun SunCurveView(curve: SunCurve, nowMs: Long, modifier: Modifier) {
     Canvas(modifier) {
         val highest = max(curve.elevations.max(), 10.0)
         val lowest = curve.elevations.min().coerceAtMost(-10.0)
@@ -356,7 +391,7 @@ private fun SunCurveView(curve: SunCurve, modifier: Modifier) {
             drawPath(day, RideColors.Warn, style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round))
         }
 
-        val fraction = ((now - curve.dayStartMs).toDouble() / (SunCurve.STEP_MS * (SunCurve.POINTS - 1))).coerceIn(0.0, 1.0)
+        val fraction = ((nowMs - curve.dayStartMs).toDouble() / (SunCurve.STEP_MS * (SunCurve.POINTS - 1))).coerceIn(0.0, 1.0)
         val position = fraction * (SunCurve.POINTS - 1)
         val index = position.toInt().coerceAtMost(SunCurve.POINTS - 2)
         val elevation = curve.elevations[index] + (curve.elevations[index + 1] - curve.elevations[index]) * (position - index)

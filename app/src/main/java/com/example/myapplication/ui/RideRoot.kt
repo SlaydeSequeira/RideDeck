@@ -32,6 +32,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.example.myapplication.core.ApplyScreenLight
 import com.example.myapplication.core.OverlayHost
@@ -41,6 +43,7 @@ import com.example.myapplication.layout.GridDashboard
 import com.example.myapplication.layout.LayoutEditor
 import com.example.myapplication.layout.LayoutStore
 import com.example.myapplication.layout.RideLayout
+import com.example.myapplication.layout.RideLayoutSaver
 import com.example.myapplication.layout.SETTINGS_BUTTON_MARGIN
 import com.example.myapplication.layout.SETTINGS_BUTTON_SIZE
 import com.example.myapplication.layout.dashboardInsets
@@ -59,8 +62,11 @@ private val LOCATION_PERMISSIONS = arrayOf(
 fun RideRoot(services: RideServices, store: LayoutStore) {
     var settingsOpen by remember { mutableStateOf(false) }
 
-    /** The layout open in the editor, if any. A new layout is not in [store] until it is saved. */
-    var editing by remember { mutableStateOf<RideLayout?>(null) }
+    /**
+     * The layout open in the editor, if any. A new layout is not in [store] until it is saved.
+     * Kept when Android closes the app in the background, so the editor opens again on return.
+     */
+    var editing by rememberSaveable(stateSaver = RideLayoutSaver) { mutableStateOf<RideLayout?>(null) }
 
     val active = store.active
     val draft = editing
@@ -102,10 +108,12 @@ fun RideRoot(services: RideServices, store: LayoutStore) {
                     .clickable(interactionSource = null, indication = null) { settingsOpen = false },
             )
         }
+        // The sheet slides in from the edge it sits against: the left one in a right-to-left language.
+        val fromEnd = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
         AnimatedVisibility(
             visible = settingsOpen,
-            enter = slideInHorizontally { it },
-            exit = slideOutHorizontally { it },
+            enter = slideInHorizontally { it * fromEnd },
+            exit = slideOutHorizontally { it * fromEnd },
             modifier = Modifier.align(Alignment.CenterEnd),
         ) {
             SettingsPanel(
@@ -116,14 +124,9 @@ fun RideRoot(services: RideServices, store: LayoutStore) {
                     settingsOpen = false
                     editing = layout
                 },
-                modifier = Modifier.widthIn(max = 440.dp).fillMaxWidth(),
+                modifier = Modifier.widthIn(max = SETTINGS_PANEL_MAX_WIDTH).fillMaxWidth(),
             )
         }
-
-        // The dimmest brightness goes below what the phone's own lowest allows by darkening
-        // the picture itself. Drawn over everything, it takes no touches.
-        val veil = light.veil
-        if (veil > 0f) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = veil)))
 
         if (draft != null) {
             LayoutEditor(
@@ -137,6 +140,11 @@ fun RideRoot(services: RideServices, store: LayoutStore) {
                 },
             )
         }
+
+        // The dimmest brightness goes below what the phone's own lowest allows by darkening
+        // the picture itself. Drawn over everything, the editor too, it takes no touches.
+        val veil = light.veil
+        if (veil > 0f) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = veil)))
     }
 }
 

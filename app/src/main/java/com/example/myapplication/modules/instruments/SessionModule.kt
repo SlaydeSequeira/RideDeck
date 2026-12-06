@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -32,12 +33,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -76,9 +79,20 @@ private val SESSION_LABEL_FROM = 96.dp
 /** About what "1:02:03" or "199 km/h" needs at the wide layout's size. */
 private val SESSION_STAT_MIN_WIDTH = 72.dp
 
+/** Narrower figures than this get short captions: "AVG SPEED", the longest, needs about 60 dp. */
+private val SESSION_CAPTION_FROM = 62.dp
+
+/**
+ * The wide layout's least height: one line of figures (35 dp) over the buttons (44 dp) and
+ * the gap between them. A lower wide tile (two rows on a phone held sideways) cut the
+ * figures off at the bottom, so it gets the small layout instead.
+ */
+private val SESSION_WIDE_FROM_HEIGHT = 85.dp
+
 /**
  * The ride tracker: start a ride and it counts time, distance, average and top
  * speed until the rider ends it. The counting itself lives in [RideSession].
+ * Tapping the tile away from its buttons opens the ride page ([showRidePage]).
  */
 @Composable
 fun SessionModule(services: RideServices, modifier: Modifier = Modifier) {
@@ -111,6 +125,7 @@ fun SessionModule(services: RideServices, modifier: Modifier = Modifier) {
             RideSignal.OK -> SessionStatus("Live", RideColors.Good, pulsing = true)
             RideSignal.OFF, RideSignal.SWITCHED_OFF -> SessionStatus("GPS off", RideColors.Accent, alert = true)
             RideSignal.APPROXIMATE -> SessionStatus("Precise off", RideColors.Accent, alert = true)
+            RideSignal.WEAK -> SessionStatus("Weak GPS", RideColors.Warn, alert = true)
             else -> SessionStatus("No GPS", RideColors.Warn, alert = true)
         }
         phase == RideSessionPhase.PAUSED -> SessionStatus("Paused", RideColors.Warn)
@@ -146,17 +161,32 @@ fun SessionModule(services: RideServices, modifier: Modifier = Modifier) {
         onClear = session::reset,
     )
 
+    // Everything on this tile is laid out in rows and buttons of a set height, with the time
+    // filling what is left. A larger system font only pushed the figures out of the bottom of
+    // their rows and crowded the time out beside a long status, so text here never grows past
+    // the size the layout was made for (a smaller font setting still shrinks it).
+    val density = LocalDensity.current
+    val tileDensity = remember(density) { Density(density.density, min(density.fontScale, 1f)) }
     RideTile {
-        BoxWithConstraints(modifier.fillMaxSize()) {
-            val pad = if (maxHeight < 150.dp || maxWidth < 200.dp) 10.dp else 12.dp
-            val width = maxWidth - pad * 2
-            val height = maxHeight - pad * 2
-            Box(Modifier.fillMaxSize().padding(pad)) {
-                when {
-                    width >= 300.dp && height < 200.dp -> SessionWide(view, width, height)
-                    height >= 200.dp -> SessionRoomy(view, width)
-                    height >= 132.dp -> SessionMedium(view, width, height)
-                    else -> SessionSmall(view, width)
+        CompositionLocalProvider(LocalDensity provides tileDensity) {
+            // Tapping anywhere on the tile that isn't a button opens the ride page: the whole ride
+            // and the rides before it. The buttons (and the time, while it asks for location)
+            // take their own taps first, so this never gets in their way.
+            BoxWithConstraints(
+                modifier
+                    .fillMaxSize()
+                    .clickable(onClickLabel = "Open ride details", role = Role.Button) { showRidePage(services) },
+            ) {
+                val pad = if (maxHeight < 150.dp || maxWidth < 200.dp) 10.dp else 12.dp
+                val width = maxWidth - pad * 2
+                val height = maxHeight - pad * 2
+                Box(Modifier.fillMaxSize().padding(pad)) {
+                    when {
+                        width >= 300.dp && height >= SESSION_WIDE_FROM_HEIGHT && height < 200.dp -> SessionWide(view, width, height)
+                        height >= 200.dp -> SessionRoomy(view, width)
+                        height >= 132.dp -> SessionMedium(view, width, height)
+                        else -> SessionSmall(view, width)
+                    }
                 }
             }
         }
@@ -265,7 +295,7 @@ private class SessionView(
  * show, and only while the app is on screen.
  */
 @Composable
-private fun sessionRunningClock(session: RideSession): Long {
+internal fun sessionRunningClock(session: RideSession): Long {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var shown by remember { mutableLongStateOf(session.elapsedMs()) }
     LaunchedEffect(session, lifecycle) {
@@ -326,7 +356,7 @@ private fun SessionMedium(view: SessionView, width: Dp, height: Dp) {
         }
         Spacer(Modifier.height(4.dp))
         // A slightly shorter tile keeps the time large and gives up the second row of numbers.
-        SessionStats(view, columns = 2, rows = if (height >= 160.dp) 2 else 1, valueSize = 17.sp, rowHeight = 35.dp)
+        SessionStats(view, columns = 2, rows = if (height >= 160.dp) 2 else 1, valueSize = 17.sp, rowHeight = 35.dp, width = width)
         Spacer(Modifier.height(6.dp))
         SessionButtons(view, width, Modifier.fillMaxWidth().height(44.dp))
     }
@@ -337,7 +367,12 @@ private fun SessionMedium(view: SessionView, width: Dp, height: Dp) {
 private fun SessionRoomy(view: SessionView, width: Dp) {
     val broad = width >= 300.dp
     Column(Modifier.fillMaxSize()) {
-        SessionStatusLine(view, titled = true)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            SessionStatusLine(view, titled = true)
+            Spacer(Modifier.weight(1f))
+            // A quiet hint that the tile opens a page of its own.
+            GlyphIcon(Glyph.Forward, RideColors.Muted, Modifier.size(16.dp))
+        }
         FitText(
             text = view.time,
             modifier = Modifier.weight(1f).fillMaxWidth().sessionAllow(view),
@@ -345,7 +380,7 @@ private fun SessionRoomy(view: SessionView, width: Dp) {
             weight = FontWeight.Bold,
             alignment = Alignment.CenterStart,
         )
-        SessionStats(view, columns = if (broad) 4 else 2, rows = if (broad) 1 else 2, valueSize = 21.sp, rowHeight = 42.dp)
+        SessionStats(view, columns = if (broad) 4 else 2, rows = if (broad) 1 else 2, valueSize = 21.sp, rowHeight = 42.dp, width = width)
         Spacer(Modifier.height(8.dp))
         SessionButtons(view, width, Modifier.fillMaxWidth().height(52.dp))
     }
@@ -378,6 +413,7 @@ private fun SessionWide(view: SessionView, width: Dp, height: Dp) {
                 rows = if (fourAcross || !twoLines) 1 else 2,
                 valueSize = if (tall) 21.sp else 17.sp,
                 rowHeight = rowHeight,
+                width = width - timeWidth - 14.dp,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -427,10 +463,13 @@ private fun SessionStats(
     rows: Int,
     valueSize: TextUnit,
     rowHeight: Dp,
+    /** The room the figures have across. */
+    width: Dp,
     modifier: Modifier = Modifier,
 ) {
-    // Four to a line leaves each caption little room, so those are abbreviated.
-    val short = columns >= 4
+    // Four to a line leaves each caption little room, so those are abbreviated; so does a
+    // narrow tile (one beside the settings button, say), where "AVG SPEED" was cut to "AVG SP…".
+    val short = columns >= 4 || width / columns < SESSION_CAPTION_FROM
     val stats = listOf(
         Triple(if (short) "Dist" else "Distance", view.distance.value, view.distance.unit),
         Triple(if (short) "Avg" else "Avg speed", view.average.value, view.average.unit),

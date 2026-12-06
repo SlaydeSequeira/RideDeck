@@ -42,8 +42,15 @@ class HubLocationEngine(private val hub: LocationHub) : LocationEngine {
         looper: Looper?,
     ) {
         feeds.remove(callback)?.cancel()
+        // The hub hands its newest fix to every new listener, and keeps it when signal is lost.
+        // Passed on as a live reading, an old one would make the marker look current again each
+        // time the map restarts; the map still gets it, as the last known position.
+        val replayed = hub.fix.value
         feeds[callback] = scope.launch {
-            hub.fix.filterNotNull().collect { callback.onSuccess(LocationEngineResult.create(it.toLocation())) }
+            hub.fix.filterNotNull().collect {
+                if (it === replayed && it.ageMs > REPLAY_MAX_AGE_MS) return@collect
+                callback.onSuccess(LocationEngineResult.create(it.toLocation()))
+            }
         }
     }
 
@@ -78,5 +85,8 @@ class HubLocationEngine(private val hub: LocationHub) : LocationEngine {
 
     private companion object {
         const val MIN_HEADING_SPEED_MPS = 1f
+
+        // How old a fix may be when the map starts listening and still count as live.
+        const val REPLAY_MAX_AGE_MS = 5_000L
     }
 }

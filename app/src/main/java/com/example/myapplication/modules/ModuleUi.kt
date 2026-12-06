@@ -39,12 +39,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -233,14 +236,37 @@ fun ModuleMessage(
     action: String? = null,
     onAction: () -> Unit = {},
 ) {
+    // Lines of words grow with the phone's font size setting, so the room they take is
+    // worked out from the line heights used below, in sp, rather than fixed in dp.
+    val density = LocalDensity.current
+    val wordsLine = density.textLineHeight(14.sp, 18.sp)
+    // The button's letters need about 20 sp of its 24 sp line; a little squeeze only trims the spare.
+    val button = density.textLineHeight(MESSAGE_BUTTON_TEXT, 20.sp) + 24.dp
+    // A button must hold its words whole: squeezed, it shows only the first line of them,
+    // "Set your" for "Set your range". Its width is the words' plus both paddings, and a hair.
+    val measurer = rememberTextMeasurer()
+    val buttonStyle = LocalTextStyle.current.merge(TextStyle(fontSize = MESSAGE_BUTTON_TEXT, fontWeight = FontWeight.SemiBold))
+    val buttonWidth = remember(action, buttonStyle, measurer) {
+        if (action == null) {
+            0.dp
+        } else {
+            with(density) { measurer.measure(action, buttonStyle, maxLines = 1, softWrap = false).size.width.toDp() } + 62.dp
+        }
+    }
     BoxWithConstraints(modifier.fillMaxSize()) {
-        if (maxHeight < MESSAGE_BUTTON_FROM_HEIGHT || maxWidth < MESSAGE_BUTTON_FROM_WIDTH) {
-            // As many 16 dp lines as fit above the action, so a tall, narrow tile isn't cut to two.
-            val room = maxHeight - 12.dp - if (action != null) 19.dp else 0.dp
-            CompactMessage(text, action, onAction, lines = (room / 16.dp).toInt().coerceIn(1, 4))
+        // The full message's padding and gap, its button and one line of words.
+        val fullNeeds = 28.dp + button + wordsLine
+        val fullFits = maxHeight >= maxOf(MESSAGE_BUTTON_FROM_HEIGHT, fullNeeds) &&
+            maxWidth >= maxOf(MESSAGE_BUTTON_FROM_WIDTH, buttonWidth)
+        if (!fullFits) {
+            // As many lines as fit above the action, so a tall, narrow tile isn't cut to two.
+            val line = density.textLineHeight(13.sp, 16.sp)
+            val actionRoom = if (action != null) density.textLineHeight(14.sp, 17.sp) + 2.dp else 0.dp
+            val room = maxHeight - 12.dp - actionRoom
+            CompactMessage(text, action, onAction, lines = (room / line).toInt().coerceIn(1, 4))
         } else {
             // As many lines of words as leave room for the button.
-            val lines = if (action == null) 3 else ((maxHeight - 72.dp) / 18.dp).toInt().coerceIn(1, 3)
+            val lines = if (action == null) 3 else ((maxHeight - 28.dp - button) / wordsLine).toInt().coerceIn(1, 3)
             FullMessage(text, action, onAction, lines)
         }
     }
@@ -249,6 +275,17 @@ fun ModuleMessage(
 /** Lower or narrower than these, a message has no room for a button under its words. */
 private val MESSAGE_BUTTON_FROM_HEIGHT = 100.dp
 private val MESSAGE_BUTTON_FROM_WIDTH = 120.dp
+
+/** The size of the words on a message's button. */
+private val MESSAGE_BUTTON_TEXT = 15.sp
+
+/**
+ * How tall a line of [fontSize] text with [lineHeight] is laid out. A large font setting grows
+ * big sizes less than small ones, and a line keeps its height in proportion to its font size,
+ * so converting the line height on its own would come out too short.
+ */
+private fun Density.textLineHeight(fontSize: TextUnit, lineHeight: TextUnit): Dp =
+    fontSize.toDp() * (lineHeight.value / fontSize.value)
 
 /** A low tile's message: the words, the action in blue under them, and the whole tile to tap. */
 @Composable
@@ -307,7 +344,7 @@ private fun FullMessage(text: String, action: String?, onAction: () -> Unit, lin
             Text(
                 text = action,
                 color = Color.Black,
-                fontSize = 15.sp,
+                fontSize = MESSAGE_BUTTON_TEXT,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 modifier = Modifier

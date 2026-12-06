@@ -44,6 +44,10 @@ internal enum class RideSessionPhase {
 internal class RideSession(private val services: RideServices) : AutoCloseable {
 
     private val prefs = services.appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val historyStore = RideHistoryStore(services.appContext)
+
+    /** The shared height tracker; the ride's climb is what it counts while the ride is running. */
+    private val altitude = services.service { AltitudeTracker(services) }
 
     var phase by mutableStateOf(RideSessionPhase.IDLE)
         private set
@@ -60,6 +64,22 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
     var topSpeedMps by mutableFloatStateOf(0f)
         private set
 
+    /** Metres climbed while the ride was running (pauses don't count). */
+    var climbM by mutableDoubleStateOf(0.0)
+        private set
+
+    /** True once the phone has given a usable height during this ride, so [climbM] means something. */
+    var climbKnown by mutableStateOf(false)
+        private set
+
+    /** When this ride was started, as time of day; 0 when not known. */
+    var startedAtMs by mutableLongStateOf(0L)
+        private set
+
+    /** Finished rides, newest first, at most [RideHistoryStore.MAX_RIDES]. */
+    var pastRides by mutableStateOf(historyStore.load())
+        private set
+
     /** Distance over moving time. Zero until there is enough of both to mean something. */
     val averageSpeedMps: Float
         get() = if (movingMs >= MIN_MOVING_FOR_AVERAGE_MS) (distanceM / (movingMs / 1000.0)).toFloat() else 0f
@@ -71,6 +91,9 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
 
     /** The last position that distance was counted up to. */
     private var anchor: Sample? = null
+
+    /** The height tracker's climb total when it was last looked at; null until the next reading. */
+    private var climbSeen: Double? = null
 
     /** The last usable reading, counted or not. */
     private var lastSeen: Sample? = null
@@ -87,7 +110,10 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
         job = services.scope.launch(Dispatchers.Main) {
             launch {
                 services.location.fix.collect { fix ->
-                    if (fix != null) runCatching { onFix(fix) }
+                    if (fix != null) {
+                        runCatching { onFix(fix) }
+                        runCatching { countClimb() }
+                    }
                 }
             }
             launch {
@@ -114,6 +140,9 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
         distanceM = 0.0
         movingMs = 0L
         topSpeedMps = 0f
+        climbM = 0.0
+        climbKnown = false
+        startedAtMs = System.currentTimeMillis()
         bankedMs = 0L
         stretchStartedAt = SystemClock.elapsedRealtime()
         forgetPosition()
@@ -137,16 +166,56 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
         save()
     }
 
-    /** Ends the ride and keeps its totals on show. */
+    /** Ends the ride, keeps its totals on show and adds it to the list of past rides. */
     fun finish() {
         when (phase) {
-            RideSessionPhase.RUNNING -> bankedMs += (SystemClock.elapsedRealtime() - stretchStartedAt).coerceAtLeast(0L)
+            RideSessionPhase.RUNNING -> {
+                countClimb() // pick up the last bit of climbing before the clock stops
+                bankedMs += (SystemClock.elapsedRealtime() - stretchStartedAt).coerceAtLeast(0L)
+            }
             RideSessionPhase.PAUSED -> Unit
             else -> return
         }
         forgetPosition()
         phase = RideSessionPhase.FINISHED
         save()
+        addToHistory()
+    }
+
+    /**
+     * Puts the ride just finished at the top of [pastRides]. A ride that went
+     * nowhere and lasted under a minute (Start tapped by mistake) isn't kept.
+     */
+    private fun addToHistory() {
+        val rideMs = bankedMs
+        if (distanceM < MIN_KEPT_DISTANCE_M && rideMs < MIN_KEPT_MS) return
+        val record = RideRecord(
+            // A ride saved by an older version has no start time: work it out from the riding time.
+            startedAtMs = startedAtMs.takeIf { it > 0L } ?: (System.currentTimeMillis() - rideMs),
+            distanceM = distanceM,
+            rideMs = rideMs,
+            movingMs = min(movingMs, rideMs),
+            averageSpeedMps = averageSpeedMps,
+            topSpeedMps = topSpeedMps,
+            climbM = climbM.takeIf { climbKnown },
+        )
+        if (startedAtMs <= 0L) startedAtMs = record.startedAtMs
+        pastRides = (listOf(record) + pastRides).take(RideHistoryStore.MAX_RIDES)
+        historyStore.save(pastRides)
+    }
+
+    /**
+     * Adds what the height tracker counted as climbing since the last reading.
+     * The tracker keeps its own running total (which the altitude tile can set
+     * back to zero), so only the growth is taken.
+     */
+    private fun countClimb() {
+        if (phase != RideSessionPhase.RUNNING) return
+        if (altitude.current) climbKnown = true
+        val total = altitude.climbM
+        val seen = climbSeen
+        if (seen != null && total > seen) climbM += total - seen
+        climbSeen = total
     }
 
     /** Clears everything, back to "no ride". */
@@ -154,6 +223,9 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
         distanceM = 0.0
         movingMs = 0L
         topSpeedMps = 0f
+        climbM = 0.0
+        climbKnown = false
+        startedAtMs = 0L
         bankedMs = 0L
         forgetPosition()
         phase = RideSessionPhase.IDLE
@@ -172,6 +244,8 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
         previousSpeed = null
         previousSpeedReported = false
         rejected = 0
+        // Height changes while paused aren't part of the ride either.
+        climbSeen = null
     }
 
     /**
@@ -302,6 +376,9 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
                 putLong(KEY_DISTANCE, distanceM.toRawBits())
                 putLong(KEY_MOVING_MS, movingMs)
                 putFloat(KEY_TOP_SPEED, topSpeedMps)
+                putLong(KEY_CLIMB, climbM.toRawBits())
+                putBoolean(KEY_CLIMB_KNOWN, climbKnown)
+                putLong(KEY_STARTED_AT, startedAtMs)
                 putLong(KEY_SAVED_WALL, nowWall)
                 if (position != null) {
                     putLong(KEY_ANCHOR_LAT, position.point.lat.toRawBits())
@@ -328,6 +405,9 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
             distanceM = Double.fromBits(prefs.getLong(KEY_DISTANCE, 0L)).let { if (it.isFinite() && it >= 0.0) it else 0.0 }
             movingMs = prefs.getLong(KEY_MOVING_MS, 0L).coerceAtLeast(0L)
             topSpeedMps = prefs.getFloat(KEY_TOP_SPEED, 0f).let { if (it.isFinite() && it >= 0f) it else 0f }
+            climbM = Double.fromBits(prefs.getLong(KEY_CLIMB, 0L)).let { if (it.isFinite() && it >= 0.0) it else 0.0 }
+            climbKnown = prefs.getBoolean(KEY_CLIMB_KNOWN, false)
+            startedAtMs = prefs.getLong(KEY_STARTED_AT, 0L).coerceAtLeast(0L)
             if (saved != RideSessionPhase.RUNNING) {
                 phase = saved
                 return
@@ -390,6 +470,13 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
         private const val KEY_ANCHOR_LON = "anchor_lon_bits"
         private const val KEY_ANCHOR_WALL = "anchor_wall"
         private const val KEY_ANCHOR_SIMULATED = "anchor_simulated"
+        private const val KEY_CLIMB = "climb_m_bits"
+        private const val KEY_CLIMB_KNOWN = "climb_known"
+        private const val KEY_STARTED_AT = "started_at_wall"
+
+        /** A ride shorter than both of these isn't added to the list of past rides. */
+        private const val MIN_KEPT_DISTANCE_M = 100.0
+        private const val MIN_KEPT_MS = 60_000L
 
         private const val FRESH_MS = 3_000L
         private const val MAX_ACCURACY_M = 30f

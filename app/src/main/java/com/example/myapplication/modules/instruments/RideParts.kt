@@ -54,7 +54,14 @@ import kotlinx.coroutines.delay
 internal enum class RideSignal(val sentence: String?, val word: String?, val action: String? = null) {
     OK(null, null),
 
-    /** There was a position, but nothing new has arrived for a while. */
+    /**
+     * Positions still come, but too seldom to measure by: indoors, between tall
+     * buildings, or with a phone whose GPS is weak. Indoors the phone falls back on
+     * Wi-Fi, which Android lets it scan only every half a minute or so.
+     */
+    WEAK("Weak GPS signal", "Weak GPS"),
+
+    /** There was a position, but nothing new has arrived for a long while. */
     STALE("No GPS signal", "No GPS"),
 
     /** Allowed to look, still looking. */
@@ -86,6 +93,9 @@ internal class RideLocation(
     val resolve: () -> Unit,
 )
 
+/** With no new position for this long, the GPS signal counts as lost rather than weak. */
+private const val RIDE_SIGNAL_LOST_MS = 60_000L
+
 /**
  * The newest position together with whether it can be trusted. Unlike the
  * shared LocationGate this never replaces the tile with a message, so an
@@ -103,6 +113,7 @@ internal fun rideLocation(services: RideServices, staleAfterMs: Long = 5_000L): 
 
     val current = fix
     val stale = current != null && rideIsStale(current, staleAfterMs)
+    val lost = current != null && rideIsStale(current, RIDE_SIGNAL_LOST_MS)
     val signal = when {
         // The demo ride needs no permission or GPS: it makes its own positions.
         simulating && current != null && !stale -> RideSignal.OK
@@ -111,7 +122,9 @@ internal fun rideLocation(services: RideServices, staleAfterMs: Long = 5_000L): 
         !precise -> RideSignal.APPROXIMATE
         current != null && !stale -> RideSignal.OK
         current == null -> RideSignal.WAITING
-        else -> RideSignal.STALE
+        // Positions that are merely late are a weak signal, not a lost one.
+        lost -> RideSignal.STALE
+        else -> RideSignal.WEAK
     }
     val resolve: () -> Unit = when (signal) {
         RideSignal.OFF, RideSignal.APPROXIMATE -> prompt

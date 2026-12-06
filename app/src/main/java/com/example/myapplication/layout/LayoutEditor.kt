@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,11 +32,13 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -45,6 +48,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,6 +60,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -63,6 +69,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -77,7 +84,8 @@ import com.example.myapplication.ui.RoundButton
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
-// How far in from a tile's bottom-right corner a touch still counts as grabbing the resize handle.
+// How far in from a tile's bottom end corner (bottom right, or bottom left in right-to-left
+// languages) a touch still counts as grabbing the resize handle. Less on a small tile.
 private val HANDLE_REACH = 40.dp
 private const val NOTICE_MS = 3_500L
 
@@ -128,6 +136,16 @@ private class EditorState(initial: RideLayout) {
 }
 
 /**
+ * Keeps the arrangement in progress when Android closes the app in the background. What
+ * was saved waits until an editor opens again, which may be on another layout (when the
+ * app came back on the dashboard instead), so it is only given back to the same layout.
+ */
+private fun editorStateSaver(layoutId: String) = Saver<EditorState, String>(
+    save = { LayoutStore.encode(it.working) },
+    restore = { text -> LayoutStore.decode(text)?.takeIf { it.id == layoutId }?.let(::EditorState) },
+)
+
+/**
  * Where a rider arranges a layout: drag tiles around a grid, pull a tile's
  * corner to resize it, add modules and take them away. The grid is a scaled
  * picture of the real screen and the tiles are stand-ins, not live modules.
@@ -142,7 +160,7 @@ fun LayoutEditor(
     /** True for a layout just made in "New layout": nothing of it is stored until Save. */
     isNew: Boolean = false,
 ) {
-    val state = remember(layout.id) { EditorState(layout) }
+    val state = rememberSaveable(layout.id, saver = editorStateSaver(layout.id)) { EditorState(layout) }
     var paletteOpen by remember { mutableStateOf(false) }
     var confirmDiscard by remember { mutableStateOf(false) }
 
@@ -209,7 +227,15 @@ fun LayoutEditor(
                         )
                     }
                     Column(Modifier.weight(1f).fillMaxHeight()) {
-                        EditorGrid(state, overlapping, liveWidth, liveHeight, Modifier.weight(1f).fillMaxWidth())
+                        // Clear of the back-swipe zone along the screen's side. Only the grid's far side comes
+                        // near one: the buttons keep the other side clear.
+                        EditorGrid(
+                            state, overlapping, liveWidth, liveHeight,
+                            Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .windowInsetsPadding(WindowInsets.systemGestures.only(WindowInsetsSides.End)),
+                        )
                         StatusLine(status, blocked)
                     }
                 }
@@ -243,7 +269,13 @@ fun LayoutEditor(
                             container = RideColors.Accent, content = Color.Black, height = 48.dp, enabled = canSave,
                         )
                     }
-                    EditorGrid(state, overlapping, liveWidth, liveHeight, Modifier.weight(1f).fillMaxWidth())
+                    EditorGrid(
+                        state, overlapping, liveWidth, liveHeight,
+                        Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .windowInsetsPadding(WindowInsets.systemGestures.only(WindowInsetsSides.Horizontal)),
+                    )
                     StatusLine(status, blocked)
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 10.dp),
@@ -390,10 +422,16 @@ private fun EditorGrid(
         // The grid can change size in the middle of a drag (the line under it growing to two
         // lines, say). The gesture keeps going and reads the size from here as it is now.
         val currentGrid by rememberUpdatedState(grid)
+        // In right-to-left languages the tiles are laid out from the grid's right-hand edge.
+        val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
 
         Box(
             Modifier
                 .size(width, height)
+                // With gesture navigation, pulling a tile from near the screen's edge towards the middle
+                // would be taken as Back. The callers keep the grid out of the back-swipe zones, because
+                // Android honours this exclusion for only 200 dp of each edge; it is a second guard.
+                .systemGestureExclusion()
                 .drawBehind {
                     // A dot at every grid crossing shows where tiles will snap.
                     val dot = 1.5.dp.toPx()
@@ -405,28 +443,36 @@ private fun EditorGrid(
                 }
                 // The gesture is read here, on the grid, which never moves. Read on
                 // a tile, the tile's own motion would distort the drag distance.
-                .pointerInput(state) {
+                .pointerInput(state, rtl) {
                     val slop = viewConfiguration.touchSlop
+                    // Touches are measured from the left edge, tiles placed from the start edge (the
+                    // right-hand one in right-to-left languages). Turned round, a touch lands on the
+                    // tile under the finger, and a drag goes the way the finger goes.
+                    fun fromStart(position: Offset) = if (rtl) Offset(size.width - position.x, position.y) else position
                     awaitEachGesture {
                         val down = awaitFirstDown()
+                        val start = fromStart(down.position)
                         val at = currentGrid
                         fun under(p: Placement) =
-                            down.position.x >= p.col * at.cellWidthPx && down.position.x < p.right * at.cellWidthPx &&
-                                down.position.y >= p.row * at.cellHeightPx && down.position.y < p.bottom * at.cellHeightPx
+                            start.x >= p.col * at.cellWidthPx && start.x < p.right * at.cellWidthPx &&
+                                start.y >= p.row * at.cellHeightPx && start.y < p.bottom * at.cellHeightPx
                         // When tiles overlap, the selected one is drawn on top, so it gets the touch.
                         val tiles = state.working.placements
                         val hit = tiles.lastOrNull { it.kind == state.selected && under(it) } ?: tiles.lastOrNull(::under)
                         state.selected = hit?.kind
                         if (hit == null) return@awaitEachGesture
                         down.consume()
-                        val resizing = down.position.x >= hit.right * at.cellWidthPx - at.handlePx &&
-                            down.position.y >= hit.bottom * at.cellHeightPx - at.handlePx
+                        // The corner reaches at most 40% of the way across a tile, so that even a small
+                        // tile on a small screen can still be carried by its middle.
+                        val reach = minOf(at.handlePx, maxOf(hit.cols * at.cellWidthPx, hit.rows * at.cellHeightPx) * 0.4f)
+                        val resizing = start.x >= hit.right * at.cellWidthPx - reach &&
+                            start.y >= hit.bottom * at.cellHeightPx - reach
                         var moved = false
                         var latest: TileDrag? = null
                         try {
                             while (true) {
                                 val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                                val offset = change.position - down.position
+                                val offset = fromStart(change.position) - start
                                 if (!moved && offset.getDistance() > slop) moved = true
                                 if (moved) {
                                     val drag = TileDrag(hit.kind, resizing, hit, offset)
@@ -589,10 +635,12 @@ private fun EditorTile(
                 maxLines = 1,
             )
         }
+        // The corner to pull is the bottom end one, which is bottom left in right-to-left languages.
+        val mirror = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1f else 1f
         GlyphIcon(
             Glyph.Corner,
             if (selected) RideColors.Accent else RideColors.Muted,
-            Modifier.align(Alignment.BottomEnd).padding(5.dp).size(18.dp),
+            Modifier.align(Alignment.BottomEnd).padding(5.dp).size(18.dp).graphicsLayer { scaleX = mirror },
         )
     }
 }

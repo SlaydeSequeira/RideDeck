@@ -7,7 +7,6 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -22,14 +21,20 @@ import kotlin.math.max
 /** A stop at least this long starts a new ride, which asks "solo or two-up?" again. */
 private const val NEW_RIDE_AFTER_MS = 30 * 60_000L
 
-/** Faster than this the bike is being ridden (about 15 km/h). */
-internal const val RIDING_MPS = 4.2
+/**
+ * Faster than this the bike is being ridden (about 10 km/h, where the question gives way to
+ * the advice). Crawling traffic counts: half an hour in a jam is not a stop before a new ride.
+ */
+internal const val RIDING_MPS = 2.8
 
 /** Slower than this the rider can safely look at a question (about 10 km/h). */
 internal const val ASKING_BELOW_MPS = 2.8
 
 /** How often, at most, "last seen moving" is written to storage while riding. */
 private const val MOVING_SAVE_GAP_MS = 30_000L
+
+/** Positions without a speed leave the advice from the last speed up for this long, through short gaps. */
+private const val SPEED_HOLD_MS = 5_000L
 
 private const val BIKE_PREFS = "ride_bike"
 private const val KEY_CC = "cc"
@@ -55,8 +60,8 @@ internal class BikeStore(context: Context) {
     var twoUp: Boolean by mutableStateOf(prefs.getBoolean(KEY_TWO_UP, false))
         private set
 
-    private var confirmedAtMs by mutableLongStateOf(prefs.getLong(KEY_CONFIRMED_AT, 0L))
-    private var movingAtMs by mutableLongStateOf(prefs.getLong(KEY_MOVING_AT, 0L))
+    private var confirmedAtMs by mutableLongStateOf(savedTime(KEY_CONFIRMED_AT))
+    private var movingAtMs by mutableLongStateOf(savedTime(KEY_MOVING_AT))
     private var savedMovingAtMs = movingAtMs
 
     fun save(profile: BikeProfile, twoUp: Boolean) {
@@ -85,6 +90,9 @@ internal class BikeStore(context: Context) {
     /** The bike was seen going at riding speed at [nowMs]. */
     fun sawRiding(nowMs: Long) {
         movingAtMs = nowMs
+        // An answer ahead of the clock was given before the clock was put back, so for this ride.
+        // Left ahead, it would keep the question away after the ride until the clock caught up.
+        if (confirmedAtMs > nowMs) confirmedAtMs = nowMs
         if (nowMs - savedMovingAtMs >= MOVING_SAVE_GAP_MS || nowMs < savedMovingAtMs) {
             savedMovingAtMs = nowMs
             prefs.edit { putLong(KEY_MOVING_AT, nowMs) }
@@ -98,6 +106,14 @@ internal class BikeStore(context: Context) {
      */
     fun needsCheck(nowMs: Long): Boolean =
         profile != null && nowMs - max(movingAtMs, confirmedAtMs) >= NEW_RIDE_AFTER_MS
+
+    /**
+     * A time saved before the phone's clock was put back lies ahead of it, and would keep the
+     * question away until the clock caught up, days later perhaps. Further ahead than a small
+     * correction, how long ago it really was is unknown, so it counts as long ago.
+     */
+    private fun savedTime(key: String): Long =
+        prefs.getLong(key, 0L).takeIf { it <= System.currentTimeMillis() + NEW_RIDE_AFTER_MS } ?: 0L
 
     private fun load(): BikeProfile? {
         val cc = prefs.getInt(KEY_CC, 0)
@@ -226,7 +242,9 @@ internal class SlopeTracker {
 
     fun onFix(fix: Fix, useBarometer: Boolean) {
         val now = fix.elapsedRealtimeMs
-        val v = fix.speedMps?.toDouble() ?: return
+        // A speed that isn't a number (a mock-location app or a faulty phone can send one) would
+        // make the distance NaN for good, and the slope with it.
+        val v = fix.speedMps?.toDouble()?.takeIf { it.isFinite() } ?: return
         val seconds = (now - lastFixMs) / 1000.0
         if (lastFixMs == 0L || seconds <= 0.0 || seconds > GAP_S) {
             // The first position, or the first after a gap: what happened in between wasn't seen.
@@ -345,10 +363,12 @@ internal class GearService(services: RideServices) : AutoCloseable {
     var slopeSource: SlopeSource? by mutableStateOf(null)
         private set
 
-    var speedMps: Double by mutableDoubleStateOf(0.0)
+    /** The newest speed in m/s; null while the positions come without one. */
+    var speedMps: Double? by mutableStateOf(null)
         private set
 
     private val slopes = SlopeTracker()
+    private var speedAtMs = 0L
     private var model: GearModel? = null
     private var advisor: GearAdvisorState? = null
     private var modelFor: Pair<BikeProfile, Boolean>? = null
@@ -394,7 +414,19 @@ internal class GearService(services: RideServices) : AutoCloseable {
         slopes.onFix(fix, useBarometer = !fix.simulated)
         slope = slopes.slope
         slopeSource = slopes.source
-        val v = fix.speedMps?.toDouble() ?: return
+        val v = fix.speedMps?.toDouble()?.takeIf { it.isFinite() }
+        if (v == null) {
+            // While GPS has no fix (indoors, in a tunnel) positions come from Wi-Fi or the mobile network,
+            // without a speed. The last speed and its advice ride out a short gap, then go: kept, they
+            // would stay up as if current, and a speed frozen above walking pace would hold the question off.
+            if (fix.elapsedRealtimeMs - speedAtMs > SPEED_HOLD_MS) {
+                speedMps = null
+                advice = null
+                fine = emptySet()
+            }
+            return
+        }
+        speedAtMs = fix.elapsedRealtimeMs
         speedMps = v
         if (v > RIDING_MPS && !fix.simulated) bikes.sawRiding(System.currentTimeMillis())
 

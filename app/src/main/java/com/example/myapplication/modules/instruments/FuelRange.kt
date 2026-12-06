@@ -41,6 +41,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -66,6 +67,8 @@ import com.example.myapplication.modules.ModuleMessage
 import com.example.myapplication.modules.OverlayScaffold
 import com.example.myapplication.modules.nav.NavApi
 import com.example.myapplication.modules.nav.Place
+import com.example.myapplication.modules.openLocationSettings
+import com.example.myapplication.modules.rememberLocationRequest
 import com.example.myapplication.ui.Glyph
 import com.example.myapplication.ui.GlyphIcon
 import com.example.myapplication.ui.LevelBar
@@ -76,6 +79,8 @@ import com.example.myapplication.ui.RideFonts
 import com.example.myapplication.ui.RideTextField
 import com.example.myapplication.ui.RoundButton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -83,8 +88,13 @@ import kotlin.math.roundToInt
 /** Lower than this, the tile is the range and a bar. */
 private val FUEL_ROWS_FROM = 100.dp
 
-/** From this height there is room for the buttons under the reading. */
-private val FUEL_BUTTONS_FROM = 118.dp
+/**
+ * From this height the caption fits over the reading as well as the buttons under it. A 3 x 2
+ * tile is lower than this on many phones (a 360 x 780 dp screen with navigation buttons, most
+ * phones on their side), so a lower panel drops the caption rather than the buttons: they are
+ * the only way to Filled up and Find fuel.
+ */
+private val FUEL_CAPTION_FROM = 118.dp
 
 private const val METERS_PER_MILE = 1609.344
 
@@ -95,6 +105,13 @@ private const val ODO_MOVING_MPS = 0.8f
 private const val ODO_STOPPED_STEP_M = 10.0
 private const val ODO_GAP_MS = 10_000L
 private const val ODO_LEAP_MPS = 70.0
+
+/**
+ * Up to this long without a usable position (a tunnel, an underpass, poor signal) the bike is
+ * taken to have ridden the straight line across. After a longer silence the phone may have
+ * gone somewhere without the bike, so nothing is counted.
+ */
+private const val ODO_BRIDGE_MS = 15 * 60_000L
 
 /** The count is written to storage after this much more road. */
 private const val ODO_SAVE_EVERY_M = 200.0
@@ -129,9 +146,7 @@ internal class FuelService(context: Context, services: RideServices) : AutoClose
         private set
 
     private var savedUsedM = usedM
-    private var anchor: GeoPoint? = null
-    private var anchorMs = 0L
-    private var leaps = 0
+    private val odometer = FuelOdometer()
 
     init {
         services.scope.launch {
@@ -168,30 +183,69 @@ internal class FuelService(context: Context, services: RideServices) : AutoClose
     }
 
     private fun onFix(fix: Fix) {
-        val step = step(fix)
+        val step = odometer.step(fix)
         if (step <= 0.0 || rangeM == null) return
         usedM += step
         if (usedM - savedUsedM >= ODO_SAVE_EVERY_M) save()
     }
 
-    /** Metres moved since the last counted position, or 0 when this one doesn't count. */
-    private fun step(fix: Fix): Double {
+    companion object {
+        const val DEFAULT_RESERVE_M = 50_000.0
+
+        /** True once the rider has said how far a tank goes, so there is distance to count. */
+        fun isSetUp(context: Context): Boolean = runCatching {
+            context.getSharedPreferences(FUEL_PREFS, Context.MODE_PRIVATE).getFloat(KEY_RANGE_M, 0f) > 0f
+        }.getOrDefault(false)
+    }
+}
+
+/**
+ * Starts the fuel count at launch once a range is set, whatever layout is on screen. Otherwise
+ * it only starts when a fuel tile first shows, and a ride on a layout without one never comes
+ * off the range. Call from the activity's onCreate.
+ */
+internal fun resumeFuelCount(services: RideServices) {
+    if (FuelService.isSetUp(services.appContext)) services.service { FuelService(services.appContext, services) }
+}
+
+/**
+ * Which GPS steps are road ridden, by the ride tracker's rules. Kept apart from
+ * [FuelService] so the rules can be tried without a phone.
+ */
+internal class FuelOdometer {
+    private var anchor: GeoPoint? = null
+    private var anchorMs = 0L
+    private var lastSeenMs = 0L
+    private var leaps = 0
+
+    /** Metres moved since the last counted position, or 0 when this one doesn't count. [ageMs] is how old [fix] is. */
+    fun step(fix: Fix, ageMs: Long = fix.ageMs): Double {
         // The demo ride burns no fuel.
         if (fix.simulated) {
             anchor = null
             return 0.0
         }
-        if (fix.ageMs > ODO_FRESH_MS) return 0.0
+        if (ageMs > ODO_FRESH_MS) return 0.0
         val accuracy = fix.accuracyM ?: ODO_WORST_ACCURACY_M
         if (accuracy > ODO_WORST_ACCURACY_M) return 0.0
         val now = fix.elapsedRealtimeMs
         val from = anchor
+        val unseenMs = now - lastSeenMs
+        lastSeenMs = now
         if (from == null || now - anchorMs > ODO_GAP_MS || now < anchorMs) {
-            // The first position, or the first after a gap: what happened in between wasn't seen.
+            // The first position, or the first in a while. With positions coming all along the rider
+            // was standing still. After a stretch with none fit to use, the bike rode on meanwhile:
+            // as the ride tracker reckons, the straight line across is the best guess at how far.
+            var across = 0.0
+            if (from != null && unseenMs > ODO_GAP_MS && unseenMs <= ODO_BRIDGE_MS) {
+                val meters = distanceMeters(from, fix.point)
+                val seconds = (now - anchorMs) / 1000.0
+                if (meters >= max(ODO_STOPPED_STEP_M, accuracy.toDouble()) && meters / seconds <= ODO_LEAP_MPS) across = meters
+            }
             anchor = fix.point
             anchorMs = now
             leaps = 0
-            return 0.0
+            return across
         }
         val meters = distanceMeters(from, fix.point)
         val moving = (fix.speedMps ?: 0f) >= ODO_MOVING_MPS
@@ -211,10 +265,6 @@ internal class FuelService(context: Context, services: RideServices) : AutoClose
         anchor = fix.point
         anchorMs = now
         return meters
-    }
-
-    companion object {
-        const val DEFAULT_RESERVE_M = 50_000.0
     }
 }
 
@@ -249,7 +299,7 @@ fun FuelModule(services: RideServices, modifier: Modifier = Modifier) {
                 append(". Double-tap to change.")
             }
             BoxWithConstraints(modifier.fillMaxSize()) {
-                val tall = maxHeight >= FUEL_BUTTONS_FROM
+                val captioned = maxHeight >= FUEL_CAPTION_FROM
                 when {
                     maxHeight < FUEL_ROWS_FROM -> FuelStrip(left / range, reading.value, reading.unit, state, spoken) { editing = true }
                     else -> FuelPanel(
@@ -259,7 +309,7 @@ fun FuelModule(services: RideServices, modifier: Modifier = Modifier) {
                         state = state,
                         spoken = spoken,
                         usedText = units.distance(fuel.usedM).let { "${it.value} ${it.unit} since fill-up" },
-                        buttons = tall,
+                        caption = captioned,
                         roomy = maxHeight >= 170.dp,
                         onEdit = { editing = true },
                         onFilled = { confirmingFill = true },
@@ -338,13 +388,16 @@ private fun FuelPanel(
     state: FuelState,
     spoken: String,
     usedText: String,
-    buttons: Boolean,
+    caption: Boolean,
     roomy: Boolean,
     onEdit: () -> Unit,
     onFilled: () -> Unit,
     onFind: () -> Unit,
 ) {
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 10.dp)) {
+    // Without the caption the tile is a low one, so the rest sits closer: the reading stays at
+    // least as large as on the lowest tile that has a caption.
+    val gap = if (caption) 8.dp else 6.dp
+    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = if (caption) 10.dp else 8.dp)) {
         Column(
             Modifier
                 .weight(1f)
@@ -359,22 +412,22 @@ private fun FuelPanel(
                     }
                 },
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                GlyphIcon(Glyph.Fuel, RideColors.Muted, Modifier.size(14.dp))
-                Spacer(Modifier.width(6.dp))
-                ModuleLabel("Fuel range", Modifier.weight(1f))
-                state.word?.let { ModuleLabel(it, color = state.color) }
+            if (caption) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    GlyphIcon(Glyph.Fuel, RideColors.Muted, Modifier.size(14.dp))
+                    Spacer(Modifier.width(6.dp))
+                    ModuleLabel("Fuel range", Modifier.weight(1f))
+                    state.word?.let { ModuleLabel(it, color = state.color) }
+                }
             }
             FuelReading(value, unit, if (state == FuelState.PLENTY) RideColors.OnSurface else state.color, Modifier.weight(1f))
-            LevelBar(fraction.toFloat(), Modifier.fillMaxWidth(), fill = state.color, thickness = 8.dp)
+            LevelBar(fraction.toFloat(), Modifier.fillMaxWidth(), fill = state.color, thickness = if (caption) 8.dp else 6.dp)
             if (roomy) {
                 DetailLine(listOf(usedText, "tap to change"), Modifier.fillMaxWidth().padding(top = 6.dp), stack = false, fontSize = 12.sp)
             }
         }
-        if (buttons) {
-            Spacer(Modifier.height(8.dp))
-            FuelButtons(state, onFilled, onFind)
-        }
+        Spacer(Modifier.height(gap))
+        FuelButtons(state, onFilled, onFind)
     }
 }
 
@@ -384,8 +437,9 @@ private val FUEL_BUTTON_GAP = 8.dp
 /**
  * "Filled up" and "Find fuel". Side by side in words when both fit; narrower,
  * "Find fuel" becomes a pump button and "Filled up" keeps its words, because
- * the range is only right if the rider can tell how to reset it. "Find fuel"
- * is lit once fuel is the next thing to think about.
+ * the range is only right if the rider can tell how to reset it. Narrower
+ * still, both are round, and smaller when two full-size ones don't fit.
+ * "Find fuel" is lit once fuel is the next thing to think about.
  */
 @Composable
 private fun FuelButtons(state: FuelState, onFilled: () -> Unit, onFind: () -> Unit) {
@@ -402,6 +456,9 @@ private fun FuelButtons(state: FuelState, onFilled: () -> Unit, onFind: () -> Un
         val filledWidth = pillWidth("Filled up")
         val bothInWords = half >= filledWidth && half >= pillWidth("Find fuel")
         val filledInWords = maxWidth - FUEL_BUTTON_HEIGHT - FUEL_BUTTON_GAP >= filledWidth
+        // Two round buttons need 88 dp. A Row gives the second only what the first leaves, so on a
+        // narrower tile (two columns on a 320 dp screen) it came out an oval, or not at all.
+        val round = minOf(FUEL_BUTTON_HEIGHT, half).coerceAtLeast(0.dp)
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(FUEL_BUTTON_GAP, Alignment.CenterHorizontally),
@@ -417,14 +474,19 @@ private fun FuelButtons(state: FuelState, onFilled: () -> Unit, onFind: () -> Un
                     RoundButton(Glyph.Fuel, "Find fuel", onFind, size = FUEL_BUTTON_HEIGHT, container = findContainer, content = findContent)
                 }
                 else -> {
-                    RoundButton(Glyph.Check, "Filled up", onFilled, size = FUEL_BUTTON_HEIGHT)
-                    RoundButton(Glyph.Fuel, "Find fuel", onFind, size = FUEL_BUTTON_HEIGHT, container = findContainer, content = findContent)
+                    RoundButton(Glyph.Check, "Filled up", onFilled, size = round)
+                    RoundButton(Glyph.Fuel, "Find fuel", onFind, size = round, container = findContainer, content = findContent)
                 }
             }
         }
     }
 }
 
+/**
+ * The range and its unit, both sized in dp from the room the tile has. Grown with a large
+ * system font, the unit would crowd the number out of a narrow tile, and the number, unable
+ * to shrink far enough, would be cut off: "212" read as "21".
+ */
 @Composable
 private fun FuelReading(value: String, unit: String, color: Color, modifier: Modifier) {
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -433,13 +495,14 @@ private fun FuelReading(value: String, unit: String, color: Color, modifier: Mod
             modifier = Modifier.weight(1f, fill = false).fillMaxHeight().alignByBaseline(),
             color = color,
             maxSize = 60.sp,
+            minSize = senseSp(10.dp),
             alignment = Alignment.CenterStart,
         )
         Text(
             text = unit,
             modifier = Modifier.alignByBaseline().padding(start = 4.dp),
             color = RideColors.Muted,
-            fontSize = 14.sp,
+            fontSize = senseSp(14.dp),
             fontFamily = RideFonts.Display,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
@@ -465,7 +528,8 @@ private fun FuelSetupDialog(fuel: FuelService, units: UnitSystem, onDone: () -> 
 
     val range = meters(rangeText)
     val reserve = meters(reserveText)
-    val used = meters(usedText)
+    // The empty field shows "0", so that is what it means.
+    val used = if (usedText.isEmpty()) 0.0 else meters(usedText)
     val rangeOk = range != null && range in 20_000.0..2_000_000.0
     val reserveOk = rangeOk && reserve != null && reserve in 0.0..range / 2
     val usedOk = rangeOk && used != null && used in 0.0..range * 1.5
@@ -484,23 +548,26 @@ private fun FuelSetupDialog(fuel: FuelService, units: UnitSystem, onDone: () -> 
         onDismiss = onDone,
         confirmEnabled = valid,
     ) {
+        // Decimal, not Number: asked for Number, a keyboard may show the digits alone, with no key
+        // for the point or comma of "37.4".
         FuelFieldLabel("Range on a full tank ($unit)")
-        RideTextField(rangeText, { rangeText = it.filter { c -> c.isDigit() }.take(4) }, "e.g. ${choices[2]}", keyboardType = KeyboardType.Number)
+        RideTextField(rangeText, { rangeText = fuelTyped(it) }, "e.g. ${choices[2]}", keyboardType = KeyboardType.Decimal)
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             for (choice in choices) {
                 FuelChip("$choice", selected = rangeText == "$choice") { rangeText = "$choice" }
             }
         }
         if (rangeText.isNotEmpty() && !rangeOk) {
-            FuelFieldNote(if (metric) "Between 20 and 2,000 km" else "Between 12 and 1,240 mi")
+            // 20 km is 12.4 mi: a whole 12 would be turned down.
+            FuelFieldNote(if (metric) "Between 20 and 2,000 km" else "Between 13 and 1,240 mi")
         }
 
         FuelFieldLabel("Warn me with this much left ($unit)")
-        RideTextField(reserveText, { reserveText = it.filter { c -> c.isDigit() }.take(4) }, if (metric) "e.g. 50" else "e.g. 30", keyboardType = KeyboardType.Number)
+        RideTextField(reserveText, { reserveText = fuelTyped(it) }, if (metric) "e.g. 50" else "e.g. 30", keyboardType = KeyboardType.Decimal)
         if (rangeOk && !reserveOk) FuelFieldNote("Up to half the range")
 
         FuelFieldLabel("Ridden since you filled up ($unit)")
-        RideTextField(usedText, { usedText = it.filter { c -> c.isDigit() }.take(4) }, "0", keyboardType = KeyboardType.Number)
+        RideTextField(usedText, { usedText = fuelTyped(it) }, "0", keyboardType = KeyboardType.Decimal)
         if (rangeOk && !usedOk) FuelFieldNote("Up to one and a half times the range")
 
         Text(
@@ -511,6 +578,25 @@ private fun FuelSetupDialog(fuel: FuelService, units: UnitSystem, onDone: () -> 
         )
     }
 }
+
+/** The decimal mark Arabic keyboards type, U+066B. */
+private val ARABIC_DECIMAL_MARK = Char(0x066B)
+
+/**
+ * What the rider typed, kept to a number the setup can read. Digits from Arabic, Persian or
+ * Devanagari keyboards become 0 to 9, the only digits the number reader knows, and one decimal
+ * mark is kept, a point or a comma as the keyboard gives it, so that "37.4" off a trip meter
+ * isn't taken for 374.
+ */
+internal fun fuelTyped(text: String): String = buildString {
+    for (c in text) {
+        if (c.isDigit()) {
+            append(c.digitToInt())
+        } else if ((c == '.' || c == ',' || c == ARABIC_DECIMAL_MARK) && none { it == '.' || it == ',' }) {
+            append(if (c == ',') ',' else '.')
+        }
+    }
+}.take(6)
 
 @Composable
 private fun FuelFieldLabel(text: String) {
@@ -552,18 +638,36 @@ private sealed interface FuelSearch {
     data object Failed : FuelSearch
 }
 
+/**
+ * How old a position may be to search from. The newest position stays in the hub while the
+ * app is out of sight with GPS off, so after riding with the app in the background it can be
+ * far behind the rider. The same limit the hub puts on a last known position.
+ */
+private const val FUEL_SEARCH_FIX_MAX_AGE_MS = 120_000L
+
+/**
+ * True when [fix] says where the rider is now. With approximate location only, Android sends a
+ * position at most every ten minutes, a kilometre or more out anyway, so any one will do.
+ */
+private fun fuelSearchCanStartFrom(fix: Fix, services: RideServices): Boolean =
+    fix.ageMs <= FUEL_SEARCH_FIX_MAX_AGE_MS || !services.location.precise.value
+
 @Composable
 private fun FuelNearbyPage(services: RideServices, onClose: () -> Unit) {
     val fix by services.location.fix.collectAsStateWithLifecycle()
+    val granted by services.location.permissionGranted.collectAsStateWithLifecycle()
+    val locationOn by services.location.locationOn.collectAsStateWithLifecycle()
+    val askPermission = rememberLocationRequest(services)
+    val context = LocalContext.current
     val units = services.settings.units
     var attempt by remember { mutableIntStateOf(0) }
     var search by remember { mutableStateOf<FuelSearch>(FuelSearch.Loading) }
-    val here = fix?.point
+    val here = fix?.takeIf { fuelSearchCanStartFrom(it, services) }?.point
 
     // Searched once per attempt, from where the rider was then: the list doesn't reshuffle while they read it.
-    LaunchedEffect(attempt, here != null) {
-        val from = services.location.fix.value?.point ?: return@LaunchedEffect
+    LaunchedEffect(attempt) {
         search = FuelSearch.Loading
+        val from = services.location.fix.filterNotNull().first { fuelSearchCanStartFrom(it, services) }.point
         search = try {
             val places = NavApi.nearbyFuel(from).sortedBy { distanceMeters(from, it.point) }
             FuelSearch.Found(from, places)
@@ -577,11 +681,9 @@ private fun FuelNearbyPage(services: RideServices, onClose: () -> Unit) {
     OverlayScaffold(title = "Fuel nearby", onClose = onClose) {
         val current = search
         when {
-            here == null -> FuelPageMessage("Waiting for GPS…")
-            current is FuelSearch.Loading -> FuelPageMessage("Looking for fuel near you…")
             current is FuelSearch.Failed -> FuelPageMessage("Couldn't search for fuel. Check the connection.", "Try again") { attempt++ }
             current is FuelSearch.Found -> if (current.places.isEmpty()) {
-                FuelPageMessage("No fuel stations found within 10 km.", "Search again") { attempt++ }
+                FuelPageMessage("No fuel stations found within ${units.distance(10_000.0)}.", "Search again") { attempt++ }
             } else {
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     items(current.places) { place ->
@@ -600,6 +702,11 @@ private fun FuelNearbyPage(services: RideServices, onClose: () -> Unit) {
                     }
                 }
             }
+            here != null -> FuelPageMessage("Looking for fuel near you…")
+            // No position will come until the rider puts this right, so say how rather than wait.
+            !granted -> FuelPageMessage("Location is off for this app.", "Allow", askPermission)
+            !locationOn -> FuelPageMessage("Location is off on this phone.", "Turn on") { context.openLocationSettings() }
+            else -> FuelPageMessage("Waiting for GPS…")
         }
     }
 }

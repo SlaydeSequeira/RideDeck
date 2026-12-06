@@ -111,9 +111,13 @@ internal class VoiceGuide(context: Context) : AutoCloseable {
         }
         try {
             tts.setAudioAttributes(attributes)
-            // The instructions are written in English, so look for an English voice
-            // first. If there is none the engine keeps whatever voice it defaults to.
-            for (locale in ENGLISH_VOICES) {
+            // The instructions are written in English, so look for an English voice first: the
+            // rider's own when it is English (an Indian or British voice picked for the phone says
+            // local street names the way riders there do), then the common ones. If there is none
+            // the engine keeps whatever voice it defaults to.
+            val own = listOfNotNull(runCatching { tts.defaultVoice?.locale }.getOrNull(), Locale.getDefault())
+                .filter { it.language == "en" || it.language == "eng" }
+            for (locale in own + ENGLISH_VOICES) {
                 if (tts.setLanguage(locale) >= TextToSpeech.LANG_AVAILABLE) break
             }
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -156,9 +160,15 @@ internal class VoiceGuide(context: Context) : AutoCloseable {
         }
         if (result == TextToSpeech.SUCCESS) {
             lastUtterance = id
-        } else if (runCatching { !tts.isSpeaking }.getOrDefault(true)) {
-            releaseFocus()
+            return
         }
+        // Turned down: the speech engine has gone away. When its app is updated the connection
+        // ends for good and Android never makes it again, so every later sentence would fail too
+        // while the voice button still says it's on. The next sentence starts a new engine.
+        runCatching { tts.shutdown() }
+        engine = null
+        ready = false
+        releaseFocus()
     }
 
     /** Called by the speech engine on one of its own threads when a sentence ends, however it ends. */

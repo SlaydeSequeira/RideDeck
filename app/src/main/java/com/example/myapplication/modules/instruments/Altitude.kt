@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -26,10 +27,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.layout.LastBaseline
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -44,6 +47,8 @@ import com.example.myapplication.ui.RideFonts
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.min
 
 /** Tiles shorter than this show one line; taller ones add the climb and descent underneath. */
 private val ALTITUDE_STACKED_FROM = 96.dp
@@ -79,7 +84,10 @@ private const val ALTITUDE_STANDING_MPS = 0.8f
  */
 private const val ALTITUDE_JUMP_MPS = 10.0
 
-/** After such a jump the smoothed height takes about this long to catch up. None of that counts. */
+/**
+ * After such a jump the smoothed height takes at least this long to catch up, and a
+ * big jump longer. None of that counts.
+ */
 private const val ALTITUDE_SETTLE_S = 20.0
 
 /** The arrow shows which way the height went over a stretch this long... */
@@ -104,6 +112,14 @@ internal enum class AltitudeTrend(val word: String?) {
 internal class AltitudeTracker(services: RideServices) {
     /** Smoothed height in metres, or null until the phone has reported one. */
     var heightM: Double? by mutableStateOf(null)
+        private set
+
+    /**
+     * False while positions keep coming but none with a height worth using (in a tunnel or a car
+     * park the phone may only have Wi-Fi and cell-tower positions, which mostly carry none): then
+     * [heightM] and [trend] are out of date, although the position itself is not.
+     */
+    var current: Boolean by mutableStateOf(false)
         private set
 
     /** Metres climbed since the app started or since [reset]. */
@@ -147,9 +163,17 @@ internal class AltitudeTracker(services: RideServices) {
     }
 
     private fun accept(fix: Fix) {
-        val reported = fix.altitudeM ?: return
         if (fix.ageMs > ALTITUDE_FRESH_MS) return
-        if ((fix.accuracyM ?: 0f) > ALTITUDE_WORST_ACCURACY_M) return
+        // Android hands on whatever height a mock-location app sets (external GPS receivers use one),
+        // even one that is not a number. It would stay in the smoothed height for good, and crash
+        // the app when rounded for display.
+        val reported = fix.altitudeM?.takeIf { it.isFinite() }
+        if (reported == null || (fix.accuracyM ?: 0f) > ALTITUDE_WORST_ACCURACY_M) {
+            // One such position now and then is normal; a run of them leaves the height on show behind.
+            if (fix.elapsedRealtimeMs - lastMs > ALTITUDE_FRESH_MS) current = false
+            return
+        }
+        current = true
 
         val now = fix.elapsedRealtimeMs
         val previous = heightM
@@ -162,7 +186,11 @@ internal class AltitudeTracker(services: RideServices) {
         }
         if (seconds == 0.0) return // the same reading handed over twice
         if (abs(reported - lastReportedM) / seconds > ALTITUDE_JUMP_MPS) {
-            settleUntilMs = now + (ALTITUDE_SETTLE_S * 1000).toLong()
+            // The smoothed height closes the same share of the gap every second, so a big jump (the
+            // demo ride starting hundreds of metres below home) still has tens of metres to go after
+            // ALTITUDE_SETTLE_S, and they would count as a descent. Wait until under a metre is left.
+            val settleS = maxOf(ALTITUDE_SETTLE_S, ALTITUDE_SMOOTHING_S * ln(abs(reported - previous)))
+            settleUntilMs = maxOf(settleUntilMs, now + (settleS * 1000).toLong())
         }
         lastMs = now
         lastReportedM = reported
@@ -228,11 +256,12 @@ fun AltitudeModule(services: RideServices, modifier: Modifier = Modifier) {
     val units = services.settings.units
 
     val height = tracker.heightM
-    val live = signal == RideSignal.OK && height != null
+    val live = signal == RideSignal.OK && height != null && tracker.current
     val view = AltitudeView(
         height = height?.let { units.altitude(it) } ?: Quantity("--", units.altitude(0.0).unit),
         known = height != null,
-        // A height from before the signal went is still roughly right, so it stays, dimmed.
+        // A height from before the signal (or the phone's height reading) went is still roughly
+        // right, so it stays, dimmed.
         ink = if (live) RideColors.OnSurface else RideColors.Muted,
         trend = if (live) tracker.trend else AltitudeTrend.LEVEL,
         climbed = units.altitude(tracker.climbM),
@@ -247,28 +276,36 @@ fun AltitudeModule(services: RideServices, modifier: Modifier = Modifier) {
         append(". Climbed ").append(view.climbed).append(", descended ").append(view.descended)
     }
 
+    // The captions, unit and climb figures sit in rows of a set size, with the height filling what
+    // is left. A larger system font (up to 200% on Android 14) pushed the climb figures out of a
+    // one-row tile and squeezed the height itself to nothing on a two-row one, so text here never
+    // grows past the size the layout was made for (a smaller font setting still shrinks it).
+    val density = LocalDensity.current
+    val tileDensity = remember(density) { Density(density.density, min(density.fontScale, 1f)) }
     RideTile {
-        BoxWithConstraints(
-            modifier
-                .fillMaxSize()
-                .combinedClickable(
-                    onClickLabel = signal.action,
-                    role = Role.Button,
-                    onLongClickLabel = "Reset climb and descent",
-                    onLongClick = tracker::reset,
-                    onClick = { if (signal.needsRider) location.resolve() },
-                )
-                .clearAndSetSemantics { contentDescription = spoken },
-        ) {
-            if (maxHeight < ALTITUDE_STACKED_FROM) {
-                AltitudeStrip(view, wide = maxWidth >= ALTITUDE_WIDE_FROM)
-            } else {
-                AltitudeStacked(
-                    view = view,
-                    width = maxWidth,
-                    height = maxHeight,
-                    pad = if (minOf(maxWidth, maxHeight) < 140.dp) 10.dp else 12.dp,
-                )
+        CompositionLocalProvider(LocalDensity provides tileDensity) {
+            BoxWithConstraints(
+                modifier
+                    .fillMaxSize()
+                    .combinedClickable(
+                        onClickLabel = signal.action,
+                        role = Role.Button,
+                        onLongClickLabel = "Reset climb and descent",
+                        onLongClick = tracker::reset,
+                        onClick = { if (signal.needsRider) location.resolve() },
+                    )
+                    .clearAndSetSemantics { contentDescription = spoken },
+            ) {
+                if (maxHeight < ALTITUDE_STACKED_FROM) {
+                    AltitudeStrip(view, wide = maxWidth >= ALTITUDE_WIDE_FROM)
+                } else {
+                    AltitudeStacked(
+                        view = view,
+                        width = maxWidth,
+                        height = maxHeight,
+                        pad = if (minOf(maxWidth, maxHeight) < 140.dp) 10.dp else 12.dp,
+                    )
+                }
             }
         }
     }

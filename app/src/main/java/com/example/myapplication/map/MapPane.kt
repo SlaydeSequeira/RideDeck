@@ -1,7 +1,9 @@
 package com.example.myapplication.map
 
 import android.annotation.SuppressLint
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.view.Gravity
 import androidx.compose.foundation.background
@@ -39,6 +41,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -47,7 +51,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -76,6 +82,7 @@ import org.maplibre.android.location.engine.LocationEngineRequest
 import org.maplibre.android.location.modes.CameraMode
 import org.maplibre.android.location.modes.RenderMode
 import org.maplibre.android.maps.MapLibreMap
+import org.maplibre.android.maps.MapLibreMapOptions
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.style.layers.CircleLayer
@@ -194,7 +201,16 @@ fun MapPane(
     /** Where the rider long-pressed, waiting for "Navigate here". */
     var droppedPin by remember { mutableStateOf<GeoPoint?>(null) }
 
-    val mapView = remember { MapView(context) }
+    /** How much room the messages along the top take, so the buttons can keep clear of them. */
+    var topSize by remember { mutableStateOf(IntSize.Zero) }
+
+    // Until its first frames are drawn the map is covered in a flat colour, a pale one by
+    // default: on the dark map that flashes at every start, and stays while the map can't load.
+    val mapView = remember {
+        val options = MapLibreMapOptions.createFromAttributes(context)
+        if (darkMap) options.foregroundLoadColor(RideColors.Background.toArgb())
+        MapView(context, options)
+    }
 
     // MapView is a classic View that must be told about every lifecycle step.
     DisposableEffect(lifecycle, mapView) {
@@ -213,7 +229,21 @@ fun MapPane(
         // The map keeps retrying by itself; this only tells the rider why it is blank.
         val onFailure = MapView.OnDidFailLoadingMapListener { loadFailed = true }
         mapView.addOnDidFailLoadingMapListener(onFailure)
+        // The map must also hear when memory runs short or the app goes out of sight, to drop
+        // the tiles it keeps cached. Android 14 and later only say so through onTrimMemory.
+        val memory = object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) mapView.onLowMemory()
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onLowMemory() = mapView.onLowMemory()
+
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+        }
+        context.applicationContext.registerComponentCallbacks(memory)
         onDispose {
+            context.applicationContext.unregisterComponentCallbacks(memory)
             mapView.removeOnDidFailLoadingMapListener(onFailure)
             lifecycle.removeObserver(observer)
             // Leaving the screen while the activity lives on: wind the view down ourselves.
@@ -227,14 +257,12 @@ fun MapPane(
     val density = LocalDensity.current
     LaunchedEffect(mapView) {
         mapView.getMapAsync { ready ->
-            val margin = with(density) { 10.dp.roundToPx() }
             ready.uiSettings.apply {
                 isCompassEnabled = false
                 isLogoEnabled = false
                 // The (i) button carries the OpenStreetMap credit, which the licence requires.
                 isAttributionEnabled = true
                 attributionGravity = Gravity.BOTTOM or Gravity.START
-                setAttributionMargins(margin, 0, 0, margin)
             }
             ready.addOnMapLongClickListener { spot ->
                 droppedPin = GeoPoint(spot.latitude, spot.longitude)
@@ -250,10 +278,26 @@ fun MapPane(
         }
     }
 
+    // The credit button keeps clear of the navigation bar and cutout, as the other buttons do:
+    // in landscape the three-button bar can sit along the map's left edge. MapLibre takes the
+    // first margin as the start side.
+    val creditInsets = controlInsets.asPaddingValues()
+    val creditStart = with(density) {
+        (creditInsets.calculateStartPadding(LocalLayoutDirection.current) + 10.dp).roundToPx()
+    }
+    val creditBottom = with(density) { (creditInsets.calculateBottomPadding() + 10.dp).roundToPx() }
+    LaunchedEffect(map, creditStart, creditBottom) {
+        val ready = map ?: return@LaunchedEffect
+        ready.uiSettings.setAttributionMargins(creditStart, 0, 0, creditBottom)
+    }
+
     LaunchedEffect(map, darkMap) {
         val ready = map ?: return@LaunchedEffect
         style = null
-        ready.setStyle(if (darkMap) STYLE_DARK else STYLE_LIGHT) { loaded ->
+        ready.setStyle(if (darkMap) STYLE_DARK else STYLE_LIGHT)
+        // Not setStyle's own callback: MapLibre forgets that one when a load fails, yet keeps
+        // retrying, so a map opened without signal would load later with no marker or route.
+        ready.getStyle { loaded ->
             style = loaded
             loadFailed = false
         }
@@ -328,6 +372,14 @@ fun MapPane(
         val edge = if (small) 8.dp else 12.dp
         // Near-black buttons vanish on the dark map, so lift them a shade there.
         val controlColor = if (darkMap) RideColors.SurfaceHigh else RideColors.Scrim
+        val insets = controlInsets.asPaddingValues()
+        val direction = LocalLayoutDirection.current
+        val insetStart = insets.calculateStartPadding(direction)
+        val insetEnd = insets.calculateEndPadding(direction)
+        val topRoom = maxWidth - insetStart - insetEnd - edge * 2
+        val measurer = rememberTextMeasurer()
+        fun widthOf(text: String, textStyle: TextStyle): Dp =
+            with(density) { measurer.measure(text, textStyle, maxLines = 1, softWrap = false).size.width.toDp() }
 
         // Messages and route actions, stacked along the top. On a small map they
         // keep to the left, clear of the buttons down the right-hand side.
@@ -335,21 +387,27 @@ fun MapPane(
             Modifier
                 .align(if (small) Alignment.TopStart else Alignment.TopCenter)
                 .windowInsetsPadding(controlInsets)
-                .padding(top = edge, start = edge, end = edge),
+                .padding(top = edge, start = edge, end = edge)
+                .onSizeChanged { topSize = it },
             horizontalAlignment = if (small) Alignment.Start else Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (hasPermission && !hasFix && style != null) {
                 if (locationOn) {
+                    // Cut off, the long message reads just "Finding your", so where it won't fit the short one shows.
+                    val findingStyle = LocalTextStyle.current.merge(TextStyle(fontSize = if (small) 14.sp else 16.sp))
+                    val findingPadding = if (small) 14.dp else 18.dp
+                    val full = "Finding your location…"
                     Text(
-                        text = "Finding your location…",
+                        text = if (widthOf(full, findingStyle) + findingPadding * 2 <= topRoom) full else "Locating…",
                         color = RideColors.OnSurface,
-                        fontSize = if (small) 14.sp else 16.sp,
+                        style = findingStyle,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .clip(RoundedCornerShape(20.dp))
                             .background(RideColors.Scrim)
-                            .padding(horizontal = if (small) 14.dp else 18.dp, vertical = if (small) 8.dp else 10.dp),
+                            .padding(horizontal = findingPadding, vertical = if (small) 8.dp else 10.dp),
                     )
                 } else {
                     MapPill(
@@ -393,18 +451,31 @@ fun MapPane(
             add(MapControl.ZoomOut)
             if (hasFix) add(MapControl.Follow)
         }
-        val insets = controlInsets.asPaddingValues()
-        val direction = LocalLayoutDirection.current
         val freeHeight = maxHeight - insets.calculateTopPadding() - insets.calculateBottomPadding() - edge * 2
-        val freeWidth = maxWidth - insets.calculateStartPadding(direction) - insets.calculateEndPadding(direction) -
-            edge * 2 - ATTRIBUTION_ROOM
-        val fitStacked = slots(freeHeight, buttonSize, gap)
+        val freeWidth = maxWidth - insetStart - insetEnd - edge * 2 - ATTRIBUTION_ROOM
+        // A stack that would run into the messages along the top stops below them instead.
+        val topWidth = with(density) { topSize.width.toDp() }
+        val topHeight = with(density) { topSize.height.toDp() }
+        val topEnd = if (small) insetStart + edge + topWidth else (maxWidth + insetStart - insetEnd + topWidth) / 2
+        val meetsTop = topHeight > 0.dp && topEnd > maxWidth - insetEnd - edge - buttonSize
+        val fitStacked = slots(if (meetsTop) freeHeight - topHeight - gap else freeHeight, buttonSize, gap)
         val fitInRow = slots(freeWidth, buttonSize, gap)
         val stacked = fitStacked >= wanted.size || fitStacked >= fitInRow
         val room = if (stacked) fitStacked else fitInRow
         val keep = CONTROL_PRIORITY.filter { it in wanted }.take(room).toSet()
+
+        val buttonRoom = edge + buttonSize + gap
+        val side = if (small) 12.dp else 32.dp
+        val pillStyle = LocalTextStyle.current.merge(
+            TextStyle(fontSize = if (small) 15.sp else 18.sp, fontWeight = FontWeight.SemiBold),
+        )
+        val pillPadding = if (small) 18.dp else 28.dp
+        // Without location the button that asks for it matters most. Where even "Find me" can't
+        // fit beside the stacked buttons, they step aside rather than cut it down to "Find".
+        val askCrowded = !hasPermission && !hasFix && stacked &&
+            widthOf("Find me", pillStyle) + pillPadding * 2 > maxWidth - side - maxOf(side, buttonRoom)
         // On a small map a dropped pin's two buttons need the full width, so the others step aside.
-        val shown = if (small && droppedPin != null) emptyList() else wanted.filter { it in keep }
+        val shown = if ((small && droppedPin != null) || askCrowded) emptyList() else wanted.filter { it in keep }
 
         val controls: @Composable () -> Unit = {
             for (control in shown) {
@@ -464,8 +535,6 @@ fun MapPane(
         }
 
         // Messages in the middle of the map: stacked, and centred in the room the buttons leave.
-        val buttonRoom = edge + buttonSize + gap
-        val side = if (small) 12.dp else 32.dp
         val end = if (stacked && shown.isNotEmpty()) maxOf(side, buttonRoom) else side
         val messageWidth = maxWidth - side - end
         Column(
@@ -488,17 +557,9 @@ fun MapPane(
                 )
             }
             if (!hasPermission && !hasFix) {
-                val pillStyle = LocalTextStyle.current.merge(
-                    TextStyle(fontSize = if (small) 15.sp else 18.sp, fontWeight = FontWeight.SemiBold),
-                )
-                val pillPadding = if (small) 18.dp else 28.dp
                 val full = "Show my location"
-                val measurer = rememberTextMeasurer()
-                val fullWidth = with(LocalDensity.current) {
-                    measurer.measure(full, pillStyle, maxLines = 1, softWrap = false).size.width.toDp()
-                }
                 Text(
-                    text = if (fullWidth + pillPadding * 2 <= messageWidth) full else "Find me",
+                    text = if (widthOf(full, pillStyle) + pillPadding * 2 <= messageWidth) full else "Find me",
                     color = Color.Black,
                     style = pillStyle,
                     maxLines = 1,
@@ -587,14 +648,19 @@ private fun LocationComponent.hasLocation() = lastKnownLocation != null
 
 /** Keeps the camera on the rider. A null [zoom] leaves the current zoom alone. */
 private fun LocationComponent.follow(northUp: Boolean, zoom: Double?) {
+    val tilt = if (northUp) 0.0 else HEADING_UP_TILT
+    // Switched while already following, MapLibre changes the mode but not the camera, which would
+    // leave north-up tilted and heading-up flat. The tilt is then moved here.
+    val wasFollowing = cameraMode == CameraMode.TRACKING_GPS || cameraMode == CameraMode.TRACKING_GPS_NORTH
     setCameraMode(
         if (northUp) CameraMode.TRACKING_GPS_NORTH else CameraMode.TRACKING_GPS,
         CAMERA_MS,
         zoom,
         null,
-        if (northUp) 0.0 else HEADING_UP_TILT,
+        tilt,
         null,
     )
+    if (wasFollowing) tiltWhileTracking(tilt, CAMERA_MS)
 }
 
 /** Draws [route], its [destination] and a [pin] the rider dropped; empty or null clears each. */

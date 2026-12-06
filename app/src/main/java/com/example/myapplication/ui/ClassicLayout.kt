@@ -41,6 +41,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.myapplication.core.RideServices
@@ -63,8 +64,9 @@ private val BANNER_MAX_WIDTH = 460.dp
 private val BANNER_MARGIN = 10.dp
 
 // The settings button floats in the screen's top-right corner. In portrait that is over the
-// map, and the banner stops short of it. In landscape it is over the player, which starts
-// below a strip of this height so that none of its buttons or cover art end up underneath.
+// map: the banner stops short of it and the map's own buttons start below it. In landscape it
+// is over the player, which starts below a strip of this height so that none of its buttons or
+// cover art end up underneath.
 private val SETTINGS_BUTTON_ROOM = SETTINGS_BUTTON_SIZE + SETTINGS_BUTTON_MARGIN
 
 /**
@@ -104,14 +106,21 @@ fun ClassicLayout(services: RideServices, modifier: Modifier = Modifier) {
 
         val sharedPx = with(LocalDensity.current) { shared.toPx() }
         val handlePx = with(LocalDensity.current) { HANDLE_THICKNESS.toPx() }
+        // In a right-to-left language the layout is mirrored: side by side, the map is on the right.
+        val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
 
         // The resize gesture lives on this fixed parent, not on the handle. The
         // handle moves as it is dragged, and a gesture measured on a moving
         // element under-reports the drag; measured here, the bar stays under the finger.
-        val resizeGesture = Modifier.pointerInput(landscape, sharedPx) {
+        val resizeGesture = Modifier.pointerInput(landscape, sharedPx, rtl) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                fun along(position: Offset) = if (landscape) position.x else position.y
+                // Measured from the map's edge. Touch positions always count from the left.
+                fun along(position: Offset) = when {
+                    !landscape -> position.y
+                    rtl -> size.width - position.x
+                    else -> position.x
+                }
                 val grab = along(down.position) - sharedPx * latestFraction.floatValue
                 if (grab < 0f || grab > handlePx) return@awaitEachGesture
                 down.consume()
@@ -134,12 +143,18 @@ fun ClassicLayout(services: RideServices, modifier: Modifier = Modifier) {
                 if (landscape) WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start
                 else WindowInsetsSides.Top + WindowInsetsSides.Horizontal,
             )
+            // The map's own messages and buttons start below what floats over its top: the banner
+            // while guiding, and otherwise, upright, the settings button in its top corner.
+            val overMap = when {
+                guiding -> BANNER_HEIGHT + BANNER_MARGIN
+                landscape -> 0.dp
+                else -> SETTINGS_BUTTON_ROOM
+            }
             // One call site for both orientations, so rotating the phone resizes
             // the map instead of rebuilding it.
             MapPane(
                 services = services,
-                // While guiding, the map's own messages and buttons start below the banner.
-                controlInsets = if (guiding) mapInsets.add(WindowInsets(top = BANNER_HEIGHT + BANNER_MARGIN)) else mapInsets,
+                controlInsets = mapInsets.add(WindowInsets(top = overMap)),
                 modifier = if (landscape) Modifier.size(mapExtent, fullHeight) else Modifier.size(fullWidth, mapExtent),
                 searchButton = true,
             )

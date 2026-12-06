@@ -55,7 +55,8 @@ import kotlinx.coroutines.delay
 // Below this width a tile holds about two short lines of text, so every message has a short form.
 private val NARROW_BELOW = 170.dp
 
-// The corner label is left off a tile too small to spare the room.
+// The corner label is left off a tile too small to spare the room. Only the width clear of the
+// settings button counts: on a narrow top-right tile the label would run under the button.
 private val LABEL_FROM_WIDTH = 110.dp
 private val LABEL_FROM_HEIGHT = 90.dp
 
@@ -113,7 +114,7 @@ fun CameraModule(services: RideServices, lens: CameraLens, modifier: Modifier = 
                 hub = hub,
                 lens = lens,
                 narrow = narrow,
-                showLabel = maxWidth >= LABEL_FROM_WIDTH && maxHeight >= LABEL_FROM_HEIGHT,
+                showLabel = maxWidth - messageInset >= LABEL_FROM_WIDTH && maxHeight >= LABEL_FROM_HEIGHT,
                 messageInset = messageInset,
             )
 
@@ -187,7 +188,9 @@ private fun LiveView(hub: CameraHub, lens: CameraLens, narrow: Boolean, showLabe
             factory = { view },
             modifier = Modifier
                 .fillMaxSize()
-                .semantics { contentDescription = "${lens.spoken} camera, live picture" },
+                // Only while the picture is up: otherwise the cover's message says what is wrong,
+                // and a screen reader shouldn't also announce a live picture that isn't there.
+                .semantics { if (showing) contentDescription = "${lens.spoken} camera, live picture" },
         )
 
         AnimatedVisibility(

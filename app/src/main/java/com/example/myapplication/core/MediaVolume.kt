@@ -65,6 +65,9 @@ class MediaVolume internal constructor(private val audio: AudioManager?) {
     fun step(up: Boolean): Boolean {
         val audio = audio ?: return false
         if (audio.isVolumeFixed) return false
+        // Each tap cancels the last raise's check: after a quick up and then down the volume is back
+        // where that raise began, which the check would take for a raise held back and press up again.
+        handler.removeCallbacksAndMessages(null)
         val before = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
         val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         val target = nextVolumeIndex(before, minVolume(audio), max, up)

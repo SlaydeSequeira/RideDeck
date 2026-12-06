@@ -88,7 +88,11 @@ class LocationHub(context: Context) {
      */
     val precise: StateFlow<Boolean> = _precise.asStateFlow()
 
-    /** False while the phone's own Location switch is off, when no app gets a position at all. */
+    /**
+     * False while the phone's own Location switch is off, when no app gets a position at all.
+     * Also false while Location is on with GPS off (the "battery saving" mode of Android 8 and
+     * older) on phones where this app listens to GPS alone: no position would ever come there.
+     */
     val locationOn: StateFlow<Boolean> = _locationOn.asStateFlow()
 
     /** The newest reading, or null before the first one. */
@@ -181,7 +185,13 @@ class LocationHub(context: Context) {
     private fun hasPrecisePermission() =
         ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
-    private fun isLocationOn() = runCatching { LocationManagerCompat.isLocationEnabled(manager) }.getOrDefault(true)
+    private fun isLocationOn() = runCatching {
+        LocationManagerCompat.isLocationEnabled(manager) &&
+            // Android 8 and older count Location as on in "battery saving" mode, which turns GPS off.
+            // Listening to GPS alone, the tiles would then say "Searching" for ever; reported as off,
+            // they offer the Location settings page, where the mode is changed.
+            (pickProvider() != LocationManager.GPS_PROVIDER || manager.isProviderEnabled(LocationManager.GPS_PROVIDER))
+    }.getOrDefault(true)
 
     @SuppressLint("MissingPermission") // only reached once hasPermission() is true
     private fun startListening() {
@@ -239,12 +249,16 @@ class LocationHub(context: Context) {
     }
 
     private fun onRealLocation(location: Location) {
+        // Android passes on whatever a mock-location app sets (external GPS receivers use one), even
+        // numbers that aren't numbers, and rounding one for a tile or handing it to the map crashes
+        // the app. Such a position is dropped; such a speed, course, height or accuracy counts as unknown.
+        if (!location.latitude.isFinite() || !location.longitude.isFinite() || abs(location.latitude) > 90.0) return
         val fix = Fix(
             point = GeoPoint(location.latitude, location.longitude),
-            speedMps = if (location.hasSpeed()) location.speed else null,
-            bearingDeg = if (location.hasBearing()) location.bearing else null,
+            speedMps = location.speed.takeIf { location.hasSpeed() && it.isFinite() },
+            bearingDeg = location.bearing.takeIf { location.hasBearing() && it.isFinite() },
             altitudeM = seaLevelAltitude(location),
-            accuracyM = if (location.hasAccuracy()) location.accuracy else null,
+            accuracyM = location.accuracy.takeIf { location.hasAccuracy() && it.isFinite() },
             elapsedRealtimeMs = LocationCompat.getElapsedRealtimeMillis(location),
         )
         lastReal = fix
@@ -252,8 +266,9 @@ class LocationHub(context: Context) {
     }
 
     private fun seaLevelAltitude(location: Location): Double? {
-        if (!location.hasAltitude()) return null
-        if (LocationCompat.hasMslAltitude(location)) return LocationCompat.getMslAltitudeMeters(location)
+        // A height that isn't a number would also make the sea-level lookup below fail for good.
+        if (!location.hasAltitude() || !location.altitude.isFinite()) return null
+        if (LocationCompat.hasMslAltitude(location)) return LocationCompat.getMslAltitudeMeters(location).takeIf { it.isFinite() }
         if (Build.VERSION.SDK_INT < 34 || seaLevelUnavailable) return location.altitude
         val here = GeoPoint(location.latitude, location.longitude)
         val lookedUpAt = seaLevelOffsetAt

@@ -11,10 +11,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -23,6 +25,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -62,6 +65,9 @@ import com.example.myapplication.modules.instruments.RideUnderwayCard
 private const val MAX_NAME_LENGTH = 24
 private val ROW_SHAPE = RoundedCornerShape(18.dp)
 
+/** The settings sheet is never wider than this; on a narrower screen it takes the whole width. */
+internal val SETTINGS_PANEL_MAX_WIDTH = 440.dp
+
 /**
  * The settings sheet: choose, create, edit, rename and delete layouts, and set
  * the few app-wide choices. [onEdit] is called with the layout to open in the
@@ -85,12 +91,20 @@ fun SettingsPanel(
 
     BackHandler(onBack = onClose)
 
+    // The sheet sits against the screen's end edge. Its start edge only reaches the screen's edge,
+    // where a sideways phone has its camera cutout or navigation bar, when it takes the whole width.
+    val clearOf = if (LocalWindowInfo.current.containerDpSize.width > SETTINGS_PANEL_MAX_WIDTH) {
+        WindowInsetsSides.Vertical + WindowInsetsSides.End
+    } else {
+        WindowInsetsSides.Vertical + WindowInsetsSides.Horizontal
+    }
+
     Column(
         modifier
             .fillMaxHeight()
             .background(RideColors.Background)
             .pointerInput(Unit) {} // touches must not fall through to the dashboard
-            .windowInsetsPadding(dashboardInsets()),
+            .windowInsetsPadding(dashboardInsets().only(clearOf)),
     ) {
         Row(
             Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp, top = 8.dp, bottom = 4.dp),
@@ -172,13 +186,7 @@ fun SettingsPanel(
             )
             Caption("Navigation picks roads that suit it. It applies from the next route.")
 
-            SectionTitle("Map")
-            SwitchRow(
-                title = "Dark map",
-                detail = "Easier on the eyes at night",
-                checked = settings.darkMap,
-                onChange = { settings.darkMap = it },
-            )
+            // The map's light and dark look is switched with the sun/moon button on the map itself.
 
             if (BuildConfig.DEBUG) {
                 SectionTitle("Try it at your desk")
@@ -344,14 +352,16 @@ private fun <T> Segmented(options: List<T>, selected: T, label: (T) -> String, o
                     .selectable(selected = on, role = Role.RadioButton, onClick = { onSelect(option) }),
                 contentAlignment = Alignment.Center,
             ) {
+                // Each choice is one word. With large text on a narrow phone, "Motorcycle" in a third
+                // of the row would break in the middle of the word; it shrinks to fit instead.
                 Text(
                     label(option),
                     color = if (on) Color.Black else RideColors.OnSurface,
-                    fontSize = 16.sp,
+                    autoSize = TextAutoSize.StepBased(minFontSize = 11.sp, maxFontSize = 16.sp),
                     lineHeight = 19.sp,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
                 )

@@ -1,11 +1,15 @@
 package com.example.myapplication.modules.nav
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,7 +41,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -51,6 +57,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.myapplication.core.RideServices
 import com.example.myapplication.core.distance
 import com.example.myapplication.core.distanceMeters
+import com.example.myapplication.map.MapPane
 import com.example.myapplication.modules.ModuleLabel
 import com.example.myapplication.modules.OverlayScaffold
 import com.example.myapplication.ui.Glyph
@@ -60,12 +67,20 @@ import com.example.myapplication.ui.RideFonts
 import com.example.myapplication.ui.RoundButton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import java.net.URLEncoder
 
 private const val MIN_QUERY_LENGTH = 3
 private const val MAX_QUERY_LENGTH = 200
 
-/** How long typing has to pause before a search is sent, so half-typed words aren't looked up. */
-private const val TYPING_PAUSE_MS = 350L
+/**
+ * How long typing has to pause before a search is sent, so half-typed words aren't looked up.
+ * Each search is two requests to a free service (see NavApi.search), so this errs on the long side.
+ */
+private const val TYPING_PAUSE_MS = 500L
+
+/** A window lower than this (a phone on its side, half a split screen) puts the field in the title row. */
+private val SHORT_PAGE_BELOW = 500.dp
 
 /** What the last search came back with. */
 private sealed interface SearchOutcome {
@@ -77,12 +92,16 @@ private sealed interface SearchOutcome {
     data class Failed(val message: String) : SearchOutcome
 }
 
+/** A place shared from another app that the search page has to finish: see [NavigationEngine.openShared]. */
+internal class SharedRequest(val found: SharedPlace)
+
 /**
  * The full-screen "Where to?" page: type a place, pick a result and guidance
  * starts. With the field empty it lists the places navigated to before.
+ * [shared] is a place another app shared, still to be looked up.
  */
 @Composable
-internal fun SearchPage(services: RideServices, engine: NavigationEngine) {
+internal fun SearchPage(services: RideServices, engine: NavigationEngine, shared: SharedRequest? = null) {
     val close = services.overlay::dismiss
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = remember { FocusRequester() }
@@ -95,8 +114,37 @@ internal fun SearchPage(services: RideServices, engine: NavigationEngine) {
     var outcome by remember { mutableStateOf<SearchOutcome>(SearchOutcome.None) }
     var searching by remember { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) } // raised by "Try again"
+    val context = LocalContext.current
 
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    /** True while a shared short link is being followed. */
+    var opening by remember { mutableStateOf(false) }
+
+    /** Said when a share held nothing to ride to. */
+    var shareNote by remember { mutableStateOf<String?>(null) }
+
+    // A shared place is shown without the keyboard in the way.
+    LaunchedEffect(Unit) { if (shared == null) runCatching { focus.requestFocus() } }
+
+    LaunchedEffect(shared) {
+        var found = shared?.found ?: return@LaunchedEffect
+        if (found is SharedPlace.ShortLink) {
+            opening = true
+            found = try {
+                engine.resolve(found)
+            } finally {
+                opening = false
+            }
+        }
+        when (found) {
+            is SharedPlace.At -> {
+                engine.go(found)
+                close()
+            }
+            // Searched near the rider like typed words, for the rider to pick from.
+            is SharedPlace.Named -> query = found.query.take(MAX_QUERY_LENGTH)
+            else -> shareNote = "Nothing to ride to in what was shared.\nSearch for the place instead."
+        }
+    }
 
     // Nobody types a place name this long; a pasted page of text would only be refused.
     val wanted = query.trim().take(MAX_QUERY_LENGTH)
@@ -134,12 +182,30 @@ internal fun SearchPage(services: RideServices, engine: NavigationEngine) {
         close()
     }
 
-    OverlayScaffold(title = "Where to?", onClose = close) {
+    fun chooseOnMap() {
+        keyboard?.hide()
+        services.overlay.show { MapPickPage(services) }
+    }
+
+    // OpenStreetMap misses many small places. Google Maps has them, and its Share button sends
+    // the place back here (see MainActivity), which starts the route.
+    fun lookUpInGoogleMaps(text: String) {
+        val url = "https://www.google.com/maps/search/?api=1&query=" + URLEncoder.encode(text, "UTF-8")
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: ActivityNotFoundException) {
+            // No app on the phone opens web links: nothing to send the rider to.
+        }
+    }
+
+    // A phone on its side keeps only 150 dp or so above the keyboard, and the title row and the
+    // field under it took 131 dp of that, so no result showed while typing. In a page that short
+    // the field takes the title's place, beside the back button.
+    val short = LocalWindowInfo.current.containerDpSize.height < SHORT_PAGE_BELOW
+    val searchField: @Composable (Modifier) -> Unit = { fieldModifier ->
         Row(
-            Modifier
-                .padding(horizontal = 12.dp, vertical = 4.dp)
-                .fillMaxWidth()
-                .height(56.dp)
+            fieldModifier
+                .height(if (short) 48.dp else 56.dp)
                 .clip(RoundedCornerShape(28.dp))
                 .background(RideColors.SurfaceHigh)
                 .padding(start = 18.dp, end = 6.dp),
@@ -186,10 +252,19 @@ internal fun SearchPage(services: RideServices, engine: NavigationEngine) {
                 )
             }
         }
+    }
+
+    OverlayScaffold(
+        title = if (short) "" else "Where to?",
+        onClose = close,
+        // Not weighted, the field takes all the width the empty title would have had.
+        actions = { if (short) searchField(Modifier.fillMaxWidth()) },
+    ) {
+        if (!short) searchField(Modifier.padding(horizontal = 12.dp, vertical = 4.dp).fillMaxWidth())
 
         // Always takes its 3 dp, so the list doesn't jump when a search starts.
         Box(Modifier.padding(horizontal = 28.dp).fillMaxWidth().height(3.dp)) {
-            if (searching) {
+            if (searching || opening) {
                 LinearProgressIndicator(
                     modifier = Modifier.fillMaxSize(),
                     color = RideColors.Accent,
@@ -205,8 +280,11 @@ internal fun SearchPage(services: RideServices, engine: NavigationEngine) {
         ) {
             when {
                 wanted.length < MIN_QUERY_LENGTH -> {
+                    val note = if (opening) "Opening the shared place…" else shareNote
+                    if (note != null) item { Note(note) }
+                    item { ChooseOnMapRow(::chooseOnMap) }
                     if (recents.isEmpty()) {
-                        item { Note("Type a place name or an address.\nYou can also press and hold a spot on the map.") }
+                        if (note == null) item { Note("Type a place name or an address.") }
                     } else {
                         item {
                             Row(
@@ -254,8 +332,11 @@ internal fun SearchPage(services: RideServices, engine: NavigationEngine) {
                     }
                 }
 
-                found is SearchOutcome.Found && found.places.isEmpty() && !searching ->
+                found is SearchOutcome.Found && found.places.isEmpty() && !searching -> {
                     item { Note("No places found for “${found.query}”.\nCheck the spelling or add the town.") }
+                    item { GoogleMapsRow { lookUpInGoogleMaps(found.query) } }
+                    item { ChooseOnMapRow(::chooseOnMap) }
+                }
 
                 found is SearchOutcome.Found -> {
                     items(found.places) { place ->
@@ -263,6 +344,8 @@ internal fun SearchPage(services: RideServices, engine: NavigationEngine) {
                         PlaceRow(place, distanceText = away) { choose(place) }
                     }
                     if (found.places.isNotEmpty()) {
+                        // Always offered: with few results it shows right under them, with many it waits at the end.
+                        item { GoogleMapsRow { lookUpInGoogleMaps(found.query) } }
                         item {
                             Text(
                                 "Places from OpenStreetMap, found with Photon by komoot",
@@ -276,6 +359,72 @@ internal fun SearchPage(services: RideServices, engine: NavigationEngine) {
                 }
             }
         }
+    }
+}
+
+/** "Look up in Google Maps", for a place OpenStreetMap doesn't have. */
+@Composable
+private fun GoogleMapsRow(onClick: () -> Unit) {
+    ActionRow(Glyph.Search, "Look up in Google Maps", "Then share the place to RideDeck to ride there", onClick)
+}
+
+@Composable
+private fun ChooseOnMapRow(onClick: () -> Unit) {
+    ActionRow(Glyph.Flag, "Choose on map", "Press and hold the spot you want", onClick)
+}
+
+/** A row that does something other than pick a place, styled like [PlaceRow] with a quieter icon. */
+@Composable
+private fun ActionRow(glyph: Glyph, title: String, detail: String, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 68.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Box(
+            Modifier.size(40.dp).clip(CircleShape).background(RideColors.AccentDim),
+            contentAlignment = Alignment.Center,
+        ) {
+            GlyphIcon(glyph, RideColors.Accent, Modifier.size(20.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, color = RideColors.Accent, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(detail, color = RideColors.Muted, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+/**
+ * A full-screen map to pick a destination on: press and hold drops a pin, and its
+ * "Navigate here" starts the route, which closes this page. Full screen in every
+ * layout, so it also works in layouts without a map tile, and gives a finger room to aim.
+ */
+@Composable
+private fun MapPickPage(services: RideServices) {
+    val close = services.overlay::dismiss
+    LaunchedEffect(Unit) {
+        val before = services.navigation.destination.value
+        services.navigation.destination.first { it != null && it != before }
+        close()
+    }
+    OverlayScaffold(title = "Choose on map", onClose = close) {
+        Text(
+            "Press and hold the spot you want to ride to.",
+            color = RideColors.Muted,
+            fontSize = 15.sp,
+            modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 10.dp),
+        )
+        MapPane(
+            services = services,
+            controlInsets = WindowInsets(0, 0, 0, 0),
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            statusBarScrim = false,
+            searchButton = false,
+        )
     }
 }
 

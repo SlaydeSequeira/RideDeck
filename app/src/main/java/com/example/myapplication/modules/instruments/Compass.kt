@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
@@ -277,7 +278,14 @@ private fun CompassRound(
                     maxLines = 1,
                 )
                 CompassDegrees(degrees, senseSp((inner * 0.34f).coerceAtLeast(13.dp)))
-                if (source.isNotEmpty() && inner >= 38.dp) ModuleLabel(source, color = sourceColor)
+                when {
+                    source.isEmpty() -> Unit
+                    inner >= 38.dp -> ModuleLabel(source, color = sourceColor)
+                    // Too small a dial for the whole word, which is most 2 x 2 tiles on phones
+                    // narrower than about 390 dp. A warning still shows, as the amber "MAG"
+                    // that stands in for "CALIBRATE" on the smallest tiles.
+                    source == "Calibrate" && inner >= 28.dp -> ModuleLabel("Mag", color = sourceColor)
+                }
             }
         }
     }
@@ -289,10 +297,13 @@ private fun CompassDegrees(degrees: String, size: androidx.compose.ui.unit.TextU
     Text(
         text = degrees,
         color = RideColors.OnSurface,
-        fontSize = size,
+        // Shrinks to fit instead of wrapping. In a narrow column with a large font size setting a
+        // wrapped "200°" keeps only its first line, and the rider reads 20.
+        autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = size),
         fontWeight = FontWeight.Medium,
         fontFamily = RideFonts.Display,
         maxLines = 1,
+        softWrap = false,
     )
 }
 
@@ -470,6 +481,19 @@ private fun compassDialAngle(heading: Float?, slow: Boolean): State<Float> {
 
 private fun compassWrap(degrees: Float): Float = ((degrees % 360f) + 360f) % 360f
 
+/**
+ * Whether to ask the rider to calibrate the compass: the magnetometer's own status
+ * ([magneticAccuracy], one of the SensorManager.SENSOR_STATUS_ values) says so, and the phone
+ * doesn't overrule it. [spreadRad] is the rotation vector's fifth number: how far off the
+ * heading may be, in radians. Phones without an estimate send -1, and Android's own sensor
+ * fusion leaves it at 0, so only a positive value is an estimate.
+ */
+internal fun compassNeedsCalibrating(magneticAccuracy: Int, spreadRad: Float): Boolean {
+    val flagged = magneticAccuracy == SensorManager.SENSOR_STATUS_UNRELIABLE ||
+        magneticAccuracy == SensorManager.SENSOR_STATUS_ACCURACY_LOW
+    return flagged && !(spreadRad > 0f && spreadRad <= 0.5f)
+}
+
 /** Degrees to add to a magnetic heading at this place to get a true one. Zero if it can't be worked out. */
 private fun compassDeclination(lat: Double, lon: Double, altitudeM: Double): Float = try {
     GeomagneticField(lat.toFloat(), lon.toFloat(), altitudeM.toFloat(), System.currentTimeMillis()).declination
@@ -488,6 +512,12 @@ private class CompassSensor(context: Context) : SensorEventListener {
     private val sensor: Sensor? = manager?.let {
         it.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) ?: it.getDefaultSensor(Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR)
     }
+
+    // Android marks every rotation-vector reading as highly accurate, whatever state the
+    // magnetometer under it is in, so whether the compass needs calibrating is asked of the
+    // magnetometer itself.
+    private val magnetometer: Sensor? = manager?.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
+    private var magneticAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_HIGH
 
     val available: Boolean get() = sensor != null
 
@@ -519,6 +549,16 @@ private class CompassSensor(context: Context) : SensorEventListener {
         } catch (_: Exception) {
             false
         }
+        // Only for its calibration state, which changes slowly, so the slowest rate will do.
+        // stop() takes it off again along with the rotation vector.
+        val calibration = magnetometer
+        if (listening && calibration != null) {
+            try {
+                manager?.registerListener(this, calibration, SensorManager.SENSOR_DELAY_NORMAL)
+            } catch (_: Exception) {
+                // The heading still works; it just can't be flagged as needing calibration.
+            }
+        }
     }
 
     fun stop() {
@@ -533,6 +573,11 @@ private class CompassSensor(context: Context) : SensorEventListener {
     }
 
     override fun onSensorChanged(event: SensorEvent) {
+        if (event.sensor?.type == Sensor.TYPE_MAGNETIC_FIELD) {
+            // Read from every reading: onAccuracyChanged stays silent when the first one is already unreliable.
+            magneticAccuracy = event.accuracy
+            return
+        }
         val values = event.values ?: return
         if (values.size < 3) return
         // Newer phones append extra numbers that some Android versions refuse to accept.
@@ -561,11 +606,7 @@ private class CompassSensor(context: Context) : SensorEventListener {
         val shown = heading
         if (shown == null || abs(angleDifference(shown.toDouble(), smoothed.toDouble())) >= 0.4) heading = smoothed
 
-        // The fifth number, where a phone supplies it, is how far off the heading may be, in radians.
-        val poorFlag = event.accuracy == SensorManager.SENSOR_STATUS_UNRELIABLE ||
-            event.accuracy == SensorManager.SENSOR_STATUS_ACCURACY_LOW
-        val spread = if (values.size > 4) values[4] else -1f
-        val poor = poorFlag && (spread < 0f || spread > 0.5f)
+        val poor = compassNeedsCalibrating(magneticAccuracy, if (values.size > 4) values[4] else -1f)
         if (poor != lowAccuracy) lowAccuracy = poor
     }
 

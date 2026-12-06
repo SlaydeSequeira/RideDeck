@@ -100,15 +100,28 @@ fun LibraryOverlay(
         onDispose { generation[0]++ }
     }
     LaunchedEffect(listing, connected) {
-        if (connected && listing == Listing.Loading) {
+        val waiting = listing
+        // The next page waits as long as a whole list, and then can be asked for again.
+        val waitingForMore = waiting is Listing.Loaded && waiting.more == More.LOADING
+        if (connected && (waiting == Listing.Loading || waitingForMore)) {
             delay(LOAD_PATIENCE_MS)
-            if (listing == Listing.Loading) listing = Listing.Failed("Spotify didn't answer.")
+            if (listing === waiting) {
+                listing = if (waiting is Listing.Loaded) {
+                    waiting.copy(more = More.FAILED)
+                } else {
+                    Listing.Failed("Spotify didn't answer.")
+                }
+            }
         }
     }
 
-    fun loadMore(loaded: Listing.Loaded) {
+    fun loadMore() {
+        // The list as it is now: a second tap that comes before the screen has caught up must
+        // not ask for the same page again, which would list it twice and skip the one after.
+        val loaded = listing as? Listing.Loaded ?: return
         if (loaded.more == More.LOADING) return
-        val mine = generation[0]
+        // Each try gets its own number, so an earlier one that gave up waiting can't add its page too.
+        val mine = ++generation[0]
         listing = loaded.copy(more = More.LOADING)
         spotify.loadLibrary(parent, offset = loaded.items.size) { result ->
             if (generation[0] != mine) return@loadLibrary
@@ -176,7 +189,7 @@ fun LibraryOverlay(
                         // Spotify hands out long lists a page at a time.
                         if (state.items.size < state.total) {
                             item {
-                                MoreRow(state.more, shown = state.items.size, total = state.total) { loadMore(state) }
+                                MoreRow(state.more, shown = state.items.size, total = state.total) { loadMore() }
                             }
                         }
                     }
