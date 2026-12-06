@@ -16,6 +16,7 @@ import androidx.core.location.LocationCompat
 import androidx.core.location.LocationListenerCompat
 import androidx.core.location.LocationManagerCompat
 import androidx.core.location.LocationRequestCompat
+import com.example.myapplication.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,9 +40,12 @@ import kotlin.math.sqrt
  * @property speedMps speed over the ground in metres per second; null when the phone didn't report one.
  * @property bearingDeg direction of travel, 0..360 with 0 = north; null when unknown, which is
  *   normal while standing still.
- * @property altitudeM height above mean sea level in metres; null when unknown. On Android 13 and
- *   older it is the raw GPS height, which can be tens of metres off sea level.
+ * @property altitudeM height above mean sea level in metres; null when unknown. Where Android gives
+ *   only the height above the GPS ellipsoid (13 and older, or when its own sea-level data is
+ *   missing), the bundled EGM96 grid ([GeoidGrid]) turns it into height above sea level.
  * @property accuracyM horizontal accuracy radius in metres; null when unknown.
+ * @property verticalAccuracyM how far off [altitudeM] may be, in metres, as the phone rates it; null
+ *   when unknown, as always before Android 8. GPS height wanders more than position does.
  * @property elapsedRealtimeMs when the reading was taken, on the [SystemClock.elapsedRealtime] clock.
  *   The newest fix stays in [LocationHub.fix] when signal is lost, so check [ageMs] before trusting it.
  * @property simulated true for made-up readings from the demo ride.
@@ -54,6 +58,7 @@ data class Fix(
     val accuracyM: Float?,
     val elapsedRealtimeMs: Long,
     val simulated: Boolean = false,
+    val verticalAccuracyM: Float? = null,
 ) {
     /** How long ago this reading was taken. */
     val ageMs: Long get() = SystemClock.elapsedRealtime() - elapsedRealtimeMs
@@ -114,6 +119,11 @@ class LocationHub(context: Context) {
     private var seaLevelOffsetAt: GeoPoint? = null
     private var seaLevelLookupRunning = false
     private var seaLevelUnavailable = false
+
+    // The bundled sea-level grid, for when Android has no sea-level data of its own. Read once, off the main thread.
+    private var geoid: GeoidGrid? = null
+    private var geoidLoading = false
+    private var geoidUnavailable = false
 
     private val listener = object : LocationListenerCompat {
         override fun onLocationChanged(location: Location) = onRealLocation(location)
@@ -260,6 +270,11 @@ class LocationHub(context: Context) {
             altitudeM = seaLevelAltitude(location),
             accuracyM = location.accuracy.takeIf { location.hasAccuracy() && it.isFinite() },
             elapsedRealtimeMs = LocationCompat.getElapsedRealtimeMillis(location),
+            verticalAccuracyM = if (LocationCompat.hasVerticalAccuracy(location)) {
+                LocationCompat.getVerticalAccuracyMeters(location).takeIf { it.isFinite() && it >= 0f }
+            } else {
+                null
+            },
         )
         lastReal = fix
         if (simulation == null) _fix.value = fix
@@ -269,11 +284,37 @@ class LocationHub(context: Context) {
         // A height that isn't a number would also make the sea-level lookup below fail for good.
         if (!location.hasAltitude() || !location.altitude.isFinite()) return null
         if (LocationCompat.hasMslAltitude(location)) return LocationCompat.getMslAltitudeMeters(location).takeIf { it.isFinite() }
-        if (Build.VERSION.SDK_INT < 34 || seaLevelUnavailable) return location.altitude
-        val here = GeoPoint(location.latitude, location.longitude)
-        val lookedUpAt = seaLevelOffsetAt
-        if (lookedUpAt == null || distanceMeters(lookedUpAt, here) > SEA_LEVEL_REFRESH_M) lookUpSeaLevel(location)
-        return seaLevelOffsetM?.let { location.altitude + it }
+        if (Build.VERSION.SDK_INT >= 34 && !seaLevelUnavailable) {
+            val here = GeoPoint(location.latitude, location.longitude)
+            val lookedUpAt = seaLevelOffsetAt
+            if (lookedUpAt == null || distanceMeters(lookedUpAt, here) > SEA_LEVEL_REFRESH_M) lookUpSeaLevel(location)
+            // Until Android's first answer, no height, rather than one that moves when it comes.
+            return seaLevelOffsetM?.let { location.altitude + it }
+        }
+        // Android 13 and older, or Android has no sea-level data here: the height is above the GPS
+        // ellipsoid, tens of metres off sea level (about 86 m too low in Bangalore, 45 m too high in
+        // Munich), so the bundled grid corrects it. Until that is read, no height rather than one
+        // that jumps by that much, which the climb count would take for a hill.
+        val grid = geoid
+        if (grid == null) {
+            if (geoidUnavailable) return location.altitude
+            loadGeoid()
+            return null
+        }
+        // GPS height is sea level's height plus the height above it, so taking sea level's off leaves the latter.
+        return location.altitude - grid.heightM(location.latitude, location.longitude)
+    }
+
+    private fun loadGeoid() {
+        if (geoidLoading) return
+        geoidLoading = true
+        scope.launch {
+            val grid = withContext(Dispatchers.IO) {
+                runCatching { appContext.resources.openRawResource(R.raw.egm96_1deg).use { GeoidGrid.read(it) } }.getOrNull()
+            }
+            geoidLoading = false
+            if (grid == null) geoidUnavailable = true else geoid = grid
+        }
     }
 
     @RequiresApi(34)

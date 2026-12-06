@@ -41,6 +41,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -180,7 +183,8 @@ fun ModuleLabel(text: String, modifier: Modifier = Modifier, color: Color = Ride
  * Small grey detail under a reading, such as "Sunset 4:02 PM · Dark 4:41 PM".
  * Its [parts] share one line when they fit. When they don't, each gets a line
  * of its own ([stack]), or the later parts are left out, so no part is ever
- * cut off in the middle.
+ * cut off in the middle. A part too long for a line of its own is set a little
+ * smaller first, so the time at its end ("First light 6:02 AM") stays whole.
  */
 @Composable
 fun DetailLine(
@@ -203,8 +207,10 @@ fun DetailLine(
             } ?: 1
         }
         if (shown < parts.size && stack) {
+            // A part too long for a line of its own is set smaller first, so the time at its end stays whole.
+            val sizes = remember(parts, room, style, measurer) { parts.map { fittingSize(it, style, room, measurer) } }
             Column(horizontalAlignment = if (centred) Alignment.CenterHorizontally else Alignment.Start) {
-                for (part in parts) DetailText(part, color, fontSize)
+                parts.forEachIndexed { i, part -> DetailText(part, color, sizes[i]) }
             }
         } else {
             DetailText(parts.take(shown).joinToString(DETAIL_JOIN), color, fontSize)
@@ -213,6 +219,23 @@ fun DetailLine(
 }
 
 private const val DETAIL_JOIN = " · "
+
+/** The smallest a detail on a line of its own shrinks to; only past this is it shortened with "…". */
+private val DETAIL_MIN_SIZE = 10.sp
+
+/** The largest size, from [style]'s down to [DETAIL_MIN_SIZE] in half steps, at which [text] fits [room] pixels. */
+private fun fittingSize(text: String, style: TextStyle, room: Int, measurer: TextMeasurer): TextUnit {
+    val full = style.fontSize
+    if (!full.isSp) return full
+    val smallest = minOf(DETAIL_MIN_SIZE.value, full.value)
+    var size = full.value
+    while (size > smallest &&
+        measurer.measure(text, style.copy(fontSize = size.sp), maxLines = 1, softWrap = false).size.width > room
+    ) {
+        size = maxOf(smallest, size - 0.5f)
+    }
+    return size.sp
+}
 
 @Composable
 private fun DetailText(text: String, color: Color, fontSize: TextUnit) {
@@ -263,7 +286,10 @@ fun ModuleMessage(
             val line = density.textLineHeight(13.sp, 16.sp)
             val actionRoom = if (action != null) density.textLineHeight(14.sp, 17.sp) + 2.dp else 0.dp
             val room = maxHeight - 12.dp - actionRoom
-            CompactMessage(text, action, onAction, lines = (room / line).toInt().coerceIn(1, 4))
+            // At the largest font sizes a one-row tile can hold a single line. Words and action
+            // together would cut the action through its letters, so the action is shown on its own.
+            val wordsFit = action == null || room >= line
+            CompactMessage(text, action, onAction, lines = (room / line).toInt().coerceIn(1, 4), showWords = wordsFit)
         } else {
             // As many lines of words as leave room for the button.
             val lines = if (action == null) 3 else ((maxHeight - 28.dp - button) / wordsLine).toInt().coerceIn(1, 3)
@@ -287,9 +313,12 @@ private val MESSAGE_BUTTON_TEXT = 15.sp
 private fun Density.textLineHeight(fontSize: TextUnit, lineHeight: TextUnit): Dp =
     fontSize.toDp() * (lineHeight.value / fontSize.value)
 
-/** A low tile's message: the words, the action in blue under them, and the whole tile to tap. */
+/**
+ * A low tile's message: the words, the action in blue under them, and the whole tile to tap.
+ * Without [showWords] only the action is drawn, and TalkBack still reads the words first.
+ */
 @Composable
-private fun CompactMessage(text: String, action: String?, onAction: () -> Unit, lines: Int) {
+private fun CompactMessage(text: String, action: String?, onAction: () -> Unit, lines: Int, showWords: Boolean = true) {
     Column(
         Modifier
             .fillMaxSize()
@@ -297,19 +326,22 @@ private fun CompactMessage(text: String, action: String?, onAction: () -> Unit, 
                 if (action != null) Modifier.clickable(role = Role.Button, onClickLabel = action, onClick = onAction)
                 else Modifier,
             )
+            .then(if (showWords) Modifier else Modifier.semantics { contentDescription = "$text $action" })
             .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text(
-            text = text,
-            color = RideColors.Muted,
-            fontSize = 13.sp,
-            lineHeight = 16.sp,
-            textAlign = TextAlign.Center,
-            maxLines = lines,
-            overflow = TextOverflow.Ellipsis,
-        )
+        if (showWords) {
+            Text(
+                text = text,
+                color = RideColors.Muted,
+                fontSize = 13.sp,
+                lineHeight = 16.sp,
+                textAlign = TextAlign.Center,
+                maxLines = lines,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         if (action != null) {
             Text(
                 text = action,

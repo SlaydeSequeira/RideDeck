@@ -90,6 +90,12 @@ private val SESSION_CAPTION_FROM = 62.dp
 private val SESSION_WIDE_FROM_HEIGHT = 85.dp
 
 /**
+ * Below this height the small layout's time row would be under 30 dp, too low for both the
+ * time and the 17 sp distance (which was cut off at the bottom), so the distance is dropped.
+ */
+private val SESSION_SMALL_LOW_BELOW = 80.dp
+
+/**
  * The ride tracker: start a ride and it counts time, distance, average and top
  * speed until the rider ends it. The counting itself lives in [RideSession].
  * Tapping the tile away from its buttons opens the ride page ([showRidePage]).
@@ -185,7 +191,7 @@ fun SessionModule(services: RideServices, modifier: Modifier = Modifier) {
                         width >= 300.dp && height >= SESSION_WIDE_FROM_HEIGHT && height < 200.dp -> SessionWide(view, width, height)
                         height >= 200.dp -> SessionRoomy(view, width)
                         height >= 132.dp -> SessionMedium(view, width, height)
-                        else -> SessionSmall(view, width)
+                        else -> SessionSmall(view, width, height)
                     }
                 }
             }
@@ -200,7 +206,12 @@ fun SessionModule(services: RideServices, modifier: Modifier = Modifier) {
  */
 @Composable
 internal fun RideUnderwayCard(services: RideServices, modifier: Modifier = Modifier) {
-    val session = remember(services) { services.existing(RideSession::class.java) } ?: return
+    // Only a running ride is picked up when the app opens. A paused one is fetched here too,
+    // or on a layout without a ride tile there would be no sign of it and no way to end it.
+    val session = remember(services) {
+        services.existing(RideSession::class.java)
+            ?: if (RideSession.savedInProgress(services.appContext)) services.service { RideSession(services) } else null
+    } ?: return
     val phase = session.phase
     val running = phase == RideSessionPhase.RUNNING
     if (!running && phase != RideSessionPhase.PAUSED) return
@@ -309,9 +320,14 @@ internal fun sessionRunningClock(session: RideSession): Long {
     return shown
 }
 
-/** Smallest: the time, the distance beside it, and the buttons. */
+/**
+ * Smallest: the time, the distance beside it, and the buttons. On a very low tile
+ * (two rows on a 16:9 phone) the distance gives way so the time can stay readable;
+ * the ride page still has it. A warning keeps its place: it needs saying.
+ */
 @Composable
-private fun SessionSmall(view: SessionView, width: Dp) {
+private fun SessionSmall(view: SessionView, width: Dp, height: Dp) {
+    val low = height < SESSION_SMALL_LOW_BELOW
     Column(Modifier.fillMaxSize()) {
         Row(
             Modifier.weight(1f).fillMaxWidth().sessionAllow(view),
@@ -324,7 +340,7 @@ private fun SessionSmall(view: SessionView, width: Dp) {
                     Modifier.alignByBaseline().padding(start = 8.dp),
                     color = view.status.color,
                 )
-            } else {
+            } else if (!low) {
                 RideReading(
                     view.distance.value,
                     view.distance.unit,
@@ -334,8 +350,8 @@ private fun SessionSmall(view: SessionView, width: Dp) {
                 )
             }
         }
-        Spacer(Modifier.height(6.dp))
-        SessionButtons(view, width, Modifier.fillMaxWidth().height(44.dp))
+        if (!low) Spacer(Modifier.height(6.dp))
+        SessionButtons(view, width, Modifier.fillMaxWidth().height(if (low) 40.dp else 44.dp))
     }
 }
 

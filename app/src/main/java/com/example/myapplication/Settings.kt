@@ -2,11 +2,11 @@ package com.example.myapplication
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.telephony.TelephonyManager
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.edit
 import com.example.myapplication.core.UnitSystem
 import com.example.myapplication.core.Vehicle
+import com.example.myapplication.core.phoneCountries
 import java.util.Locale
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
@@ -83,11 +83,8 @@ private val MILE_COUNTRIES = setOf(
  * States), so the mobile network's country comes first, then the SIM's.
  */
 private fun roadUnits(context: Context): UnitSystem {
-    val phone = context.getSystemService(TelephonyManager::class.java)
-    // A phone with no mobile network (a tablet, say) throws here on newer Android rather than answer.
-    val network = runCatching { phone?.networkCountryIso }.getOrNull()
-    val sim = runCatching { phone?.simCountryIso }.getOrNull()
-    return roadUnits(network, sim, Locale.getDefault().country)
+    val phone = phoneCountries(context)
+    return roadUnits(phone.network, phone.sim, Locale.getDefault().country)
 }
 
 /** Miles when the first of these countries that is known signs its roads in miles, otherwise kilometres. */

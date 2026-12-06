@@ -212,6 +212,14 @@ private fun LiveView(hub: CameraHub, lens: CameraLens, narrow: Boolean, showLabe
                         if (narrow) "No ${lens.spoken.lowercase()} camera." else "This phone has no ${lens.spoken.lowercase()} camera.",
                     )
 
+                    // Taking the camera would stop the other app using it, so the button says
+                    // what it does rather than offering a harmless-sounding "Retry".
+                    LensState.HeldElsewhere -> ModuleMessage(
+                        text = if (narrow) CameraProblem.IN_USE.short else CameraProblem.IN_USE.message,
+                        action = if (narrow) "Use it" else "Use it anyway",
+                        onAction = { hub.takeOver(lens) },
+                    )
+
                     is LensState.Failed -> ModuleMessage(
                         text = if (narrow) state.problem.short else state.problem.message,
                         action = when {

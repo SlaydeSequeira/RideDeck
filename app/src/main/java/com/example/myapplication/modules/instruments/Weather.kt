@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.edit
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.myapplication.core.Fix
 import com.example.myapplication.core.GeoPoint
 import com.example.myapplication.core.Quantity
 import com.example.myapplication.core.RideServices
@@ -107,6 +108,12 @@ private const val WEATHER_REFRESH_M = 5_000.0
 /** Shortest time between two automatic attempts, whether or not the last one worked. */
 private const val WEATHER_ATTEMPT_GAP_MS = 60_000L
 
+/** A position reading older than this is not taken as where the rider is now. */
+private const val WEATHER_FIX_FRESH_MS = 5 * 60_000L
+
+/** Weather fetched farther than this from the rider is not shown as theirs (the same reach as the wind tile's). */
+private const val WEATHER_NEAR_M = 25_000.0
+
 /** Shortest time between two attempts the rider asks for by tapping "Retry": only a double tap is ignored. */
 private const val WEATHER_RETRY_GAP_MS = 2_000L
 
@@ -137,30 +144,42 @@ fun WeatherModule(services: RideServices, modifier: Modifier = Modifier) {
     val service = remember(services) { services.service { WeatherService(services.appContext, services.scope) } }
     val fix by services.location.fix.collectAsStateWithLifecycle()
     val units = services.settings.units
-    // Read again when the phone's language or region changes.
-    val fahrenheit = remember(LocalConfiguration.current) { prefersFahrenheit() }
+    // Read again when the phone's language or region changes. Not from the language alone:
+    // phones all over the world are left on English (United States).
+    val context = LocalContext.current
+    val fahrenheit = remember(LocalConfiguration.current, context) { prefersFahrenheit(context) }
+    // Looked at again every minute: nothing else changes when a saved answer grows too old to show,
+    // and without this the tile stayed on "Getting the weather…" after it did, never asking for the
+    // location that was denied or switched off.
+    val tick by senseClock(60_000L)
+    val latest = service.report
+    val showSaved = remember(tick, latest) { latest?.let { weatherAgeMs(it) in 0 until WEATHER_TOO_OLD_MS } == true }
 
     RideTile {
-        if (fix == null && service.report?.let { weatherAgeMs(it) in 0 until WEATHER_TOO_OLD_MS } == true) {
+        if (fix == null && showSaved) {
             // No position yet, but the last answer is recent enough to be worth showing while the phone finds itself.
-            Box(modifier) { WeatherTile(service, units, fahrenheit) }
+            Box(modifier) { WeatherTile(service, units, fahrenheit, here = null) }
         } else {
             LocationGate(services, modifier) { reading ->
                 // Every reading is offered; the service decides whether a refresh is actually due.
-                SideEffect { service.onPosition(reading.point) }
-                WeatherTile(service, units, fahrenheit)
+                SideEffect { service.onPosition(reading) }
+                WeatherTile(service, units, fahrenheit, here = reading.point)
             }
         }
     }
 }
 
 @Composable
-private fun WeatherTile(service: WeatherService, units: UnitSystem, fahrenheit: Boolean) {
+private fun WeatherTile(service: WeatherService, units: UnitSystem, fahrenheit: Boolean, here: GeoPoint?) {
     // Looked at twice a minute so that the age shown, and the moment old data is dropped, keep up with the clock.
     val tick by senseClock(30_000L)
     val latest = service.report
     val ageMs = remember(tick, latest) { latest?.let { weatherAgeMs(it) } ?: 0L }
-    val report = latest?.takeIf { ageMs in 0 until WEATHER_TOO_OLD_MS }
+    // Weather from a place the rider has left is not theirs. With no data signal the last report
+    // stays (even the one saved at home before the ride), and was shown "for this area" up to
+    // 3 hours on. Without a position there is nothing to compare it with, so it is kept.
+    val near = latest == null || here == null || distanceMeters(latest.at, here) <= WEATHER_NEAR_M
+    val report = latest?.takeIf { ageMs in 0 until WEATHER_TOO_OLD_MS && near }
 
     // The lines of words here take the room they need and the temperature gets what is left,
     // so a larger system font only pushed the temperature out of the tile (at the largest
@@ -183,18 +202,35 @@ private fun WeatherTile(service: WeatherService, units: UnitSystem, fahrenheit: 
                     w = w,
                     h = h,
                 )
-                service.failed && !service.loading -> WeatherProblem(compact = h < 110.dp || w < 150.dp, onRetry = service::retry)
+                service.loading -> ModuleMessage("Getting the weather…")
+                service.failed -> WeatherProblem(
+                    "Couldn't get the weather.",
+                    "No weather. Tap to retry.",
+                    compact = h < 110.dp || w < 150.dp,
+                    onRetry = service::retry,
+                )
+                // The answer on show grew too old and nothing is fetching: no new position came in
+                // (GPS indoors gives none). Saying "Getting the weather…" here was untrue, and left
+                // no way to refresh by hand.
+                latest != null && service.canRetry -> WeatherProblem(
+                    "The weather is out of date.",
+                    "Weather out of date. Tap to refresh.",
+                    compact = h < 110.dp || w < 150.dp,
+                    onRetry = service::retry,
+                    action = "Refresh",
+                )
+                // Nothing yet, or no position to ask about: the first fresh reading starts a fetch.
                 else -> ModuleMessage("Getting the weather…")
             }
         }
     }
 }
 
-/** Shown when there is nothing to show: no answer from the service and nothing saved. */
+/** Shown when there is nothing to show and trying again might help. [short] is the words for a small tile. */
 @Composable
-private fun WeatherProblem(compact: Boolean, onRetry: () -> Unit) {
+private fun WeatherProblem(text: String, short: String, compact: Boolean, onRetry: () -> Unit, action: String = "Retry") {
     if (!compact) {
-        ModuleMessage("Couldn't get the weather.", action = "Retry", onAction = onRetry)
+        ModuleMessage(text, action = action, onAction = onRetry)
         return
     }
     // Too small for a separate button, so the whole tile is the button.
@@ -206,7 +242,7 @@ private fun WeatherProblem(compact: Boolean, onRetry: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = "No weather. Tap to retry.",
+            text = short,
             color = RideColors.Muted,
             fontSize = 14.sp,
             lineHeight = 18.sp,
@@ -498,10 +534,11 @@ private fun WeatherName(name: String, size: Int) {
 }
 
 /**
- * The rain in words: the whole sentence where it fits on its line, otherwise the short one.
- * The room depends on the phone's font and on what shares the line (the temperature's digits,
- * the wind), so the words are measured: guessed from the tile's width, "Rain 60% within 3 h"
- * was still cut to "Rain 60% withi…" on common sizes.
+ * The rain in words: the whole sentence where it fits on its line, otherwise the brief one,
+ * otherwise the shortest. The room depends on the phone's font and on what shares the line
+ * (the temperature's digits, the wind), so the words are measured: guessed from the tile's
+ * width, "Rain 60% within 3 h" was still cut to "Rain 60% withi…" on common sizes, and on a
+ * 360 dp wide phone even the brief "Rain 60% in 3 h" lost its hours beside the wind.
  */
 @Composable
 private fun WeatherRainFit(rain: WeatherRain, size: Int) {
@@ -510,8 +547,9 @@ private fun WeatherRainFit(rain: WeatherRain, size: Int) {
     BoxWithConstraints {
         val room = constraints.maxWidth
         val text = remember(rain, room, style, measurer) {
-            val whole = measurer.measure(rain.text, style, maxLines = 1, softWrap = false).size.width
-            if (whole <= room) rain.text else rain.brief
+            listOf(rain.text, rain.brief).firstOrNull {
+                measurer.measure(it, style, maxLines = 1, softWrap = false).size.width <= room
+            } ?: rain.short
         }
         WeatherRainLine(text, rain.level, size)
     }
@@ -663,8 +701,10 @@ private fun weatherName(code: Int): String = when (code) {
 /**
  * What a rider wants to know about rain, in a few words.
  * [level] is 0 for dry, 1 for "could well rain", 2 for "it is raining or probably will".
+ * [brief] and [short] say the same in fewer words, for narrower lines; [short] leaves out
+ * the word "Rain", which the colour of the line already says.
  */
-private data class WeatherRain(val text: String, val brief: String, val level: Int)
+private data class WeatherRain(val text: String, val brief: String, val level: Int, val short: String = brief)
 
 /**
  * [hours] are the ones not yet over. [current] is false once the report is old
@@ -696,7 +736,8 @@ private fun weatherRain(report: WeatherReport, hours: List<WeatherHour>, current
     // The hour with the highest chance ends this many hours from the start of the current one.
     val within = chances.indexOf(peak) + 1
     val text = if (within == 1) "Rain $peak% this hour" else "Rain $peak% within $within h"
-    return WeatherRain(text, "Rain $peak% in $within h", weatherRainLevel(peak))
+    val short = if (within == 1) "$peak% now" else "$peak% in $within h"
+    return WeatherRain(text, "Rain $peak% in $within h", weatherRainLevel(peak), short)
 }
 
 private fun parseWeather(body: String, at: GeoPoint, fetchedAtMs: Long): WeatherReport? = try {
@@ -802,8 +843,22 @@ internal class WeatherService(context: Context, private val scope: CoroutineScop
     private var lastAttemptAt = 0L // on the elapsedRealtime clock; 0 means never
     private var lastPoint: GeoPoint? = null
 
+    /** True when [retry] has a position to ask about. */
+    val canRetry: Boolean get() = lastPoint != null
+
+    /**
+     * Tells the service where the rider is, from a GPS reading. A reading this old says where the
+     * rider was, not where they are: the location kept from before the app went to the background
+     * was offered again on return, and fetched the weather of a place left hours ago as if it were
+     * fresh, holding back the right fetch for a minute. A few minutes still covers tunnels and stops.
+     */
+    fun onPosition(fix: Fix) {
+        if (fix.ageMs > WEATHER_FIX_FRESH_MS) return
+        onPosition(fix.point)
+    }
+
     /** Tells the service where the rider is. It fetches only when the weather it has is old or from elsewhere. */
-    fun onPosition(point: GeoPoint) {
+    private fun onPosition(point: GeoPoint) {
         lastPoint = point
         if (loading) return
         if (lastAttemptAt != 0L && SystemClock.elapsedRealtime() - lastAttemptAt < WEATHER_ATTEMPT_GAP_MS) return

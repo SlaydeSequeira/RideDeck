@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -77,8 +78,12 @@ fun LibraryOverlay(
     var listing by remember { mutableStateOf<Listing>(Listing.Loading) }
     var reload by remember { mutableIntStateOf(0) }
     // Every request goes through the connection to Spotify, which drops whenever the app
-    // leaves the screen. Lists load again once it is back.
+    // leaves the screen (a call, a message, the power button). A list not yet loaded loads
+    // once it is back; one already loaded is kept, with the pages shown so far and the place
+    // in them, since its entries still play and open over the next connection.
     val connected = spotify.status == SpotifyStatus.Connected
+    // Each folder starts at its top; the same folder keeps its place through a dropped connection.
+    val listState = remember(parent) { LazyListState() }
 
     fun goUp() {
         if (path.isEmpty()) onClose() else path.removeAt(path.lastIndex)
@@ -87,17 +92,27 @@ fun LibraryOverlay(
 
     // Bumped whenever a list starts loading afresh, so answers for an older one are dropped.
     val generation = remember { intArrayOf(0) }
-    DisposableEffect(parent, reload, connected) {
-        val mine = ++generation[0]
+    // A new folder, or "Try again", starts the list over.
+    DisposableEffect(parent, reload) {
+        generation[0]++
         listing = Listing.Loading
-        if (connected) {
+        onDispose { generation[0]++ }
+    }
+    // Runs after the one above, so it sees the list it has just started over.
+    DisposableEffect(parent, reload, connected) {
+        if (connected && listing !is Listing.Loaded) {
+            val mine = ++generation[0]
+            listing = Listing.Loading
             spotify.loadLibrary(parent) { result ->
                 if (generation[0] == mine) {
-                    listing = result.fold({ Listing.Loaded(it.items, it.total) }, { Listing.Failed(it.message) })
+                    listing = result.fold(
+                        { Listing.Loaded(it.items, it.total) },
+                        { Listing.Failed(spotify.describeLoadError(it)) },
+                    )
                 }
             }
         }
-        onDispose { generation[0]++ }
+        onDispose { }
     }
     LaunchedEffect(listing, connected) {
         val waiting = listing
@@ -160,10 +175,36 @@ fun LibraryOverlay(
         }
 
         val state = listing
+        val connecting = spotify.status == SpotifyStatus.Connecting
         when {
+            // Kept on show while the connection is away, faded and still until it is back.
+            state is Listing.Loaded -> {
+                if (!connected) ReconnectBanner(connecting, onReconnect)
+                if (state.items.isEmpty()) {
+                    Centered("Nothing here.")
+                } else {
+                    LazyColumn(Modifier.fillMaxSize().alpha(if (connected) 1f else 0.45f), state = listState) {
+                        items(state.items) { item ->
+                            LibraryRow(
+                                item = item,
+                                spotify = spotify,
+                                enabled = connected,
+                                onOpen = { path.add(item) },
+                                onPlay = { if (spotify.play(item)) onClose() },
+                            )
+                        }
+                        // Spotify hands out long lists a page at a time.
+                        if (state.items.size < state.total) {
+                            item {
+                                MoreRow(state.more, shown = state.items.size, total = state.total, enabled = connected) { loadMore() }
+                            }
+                        }
+                    }
+                }
+            }
             !connected -> Centered(
-                text = if (spotify.status == SpotifyStatus.Connecting) "Connecting to Spotify…" else "Spotify isn't connected.",
-                action = if (spotify.status == SpotifyStatus.Connecting) null else "Reconnect",
+                text = if (connecting) "Connecting to Spotify…" else "Spotify isn't connected.",
+                action = if (connecting) null else "Reconnect",
                 onAction = onReconnect,
             )
             state == Listing.Loading -> Centered("Loading…")
@@ -173,33 +214,18 @@ fun LibraryOverlay(
                 action = "Try again",
                 onAction = { reload++ },
             )
-            state is Listing.Loaded ->
-                if (state.items.isEmpty()) {
-                    Centered("Nothing here.")
-                } else {
-                    LazyColumn(Modifier.fillMaxSize()) {
-                        items(state.items) { item ->
-                            LibraryRow(
-                                item = item,
-                                spotify = spotify,
-                                onOpen = { path.add(item) },
-                                onPlay = { if (spotify.play(item)) onClose() },
-                            )
-                        }
-                        // Spotify hands out long lists a page at a time.
-                        if (state.items.size < state.total) {
-                            item {
-                                MoreRow(state.more, shown = state.items.size, total = state.total) { loadMore() }
-                            }
-                        }
-                    }
-                }
         }
     }
 }
 
 @Composable
-private fun LibraryRow(item: ListItem, spotify: SpotifyController, onOpen: () -> Unit, onPlay: () -> Unit) {
+private fun LibraryRow(
+    item: ListItem,
+    spotify: SpotifyController,
+    enabled: Boolean,
+    onOpen: () -> Unit,
+    onPlay: () -> Unit,
+) {
     val thumbnail by produceState<Bitmap?>(null, item.imageUri?.raw) {
         spotify.loadThumbnail(item.imageUri) { value = it }
     }
@@ -208,8 +234,9 @@ private fun LibraryRow(item: ListItem, spotify: SpotifyController, onOpen: () ->
     Row(
         Modifier
             .fillMaxWidth()
-            // Tapping plays when Spotify says it can; otherwise it opens the folder.
-            .clickable(enabled = usable, onClick = if (item.playable) onPlay else onOpen)
+            // Tapping plays when Spotify says it can; otherwise it opens the folder. Without a
+            // connection neither would work, and opening a folder would lose the list behind it.
+            .clickable(enabled = usable && enabled, onClick = if (item.playable) onPlay else onOpen)
             .alpha(if (usable) 1f else 0.4f)
             .heightIn(min = 80.dp)
             .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -245,7 +272,7 @@ private fun LibraryRow(item: ListItem, spotify: SpotifyController, onOpen: () ->
         when {
             // Playable folders (a playlist, an album) get a separate way in.
             item.playable && item.hasChildren ->
-                RoundButton(Glyph.Forward, "Open ${item.title.orEmpty()}", onOpen, size = 52.dp)
+                RoundButton(Glyph.Forward, "Open ${item.title.orEmpty()}", onOpen, size = 52.dp, enabled = enabled)
             item.hasChildren ->
                 GlyphIcon(Glyph.Forward, RideColors.Muted, Modifier.size(24.dp))
         }
@@ -263,13 +290,45 @@ private fun Badge(glyph: Glyph, container: Color, tint: Color) {
     }
 }
 
+/**
+ * A slim strip over a list kept on show while the connection to Spotify is away: it says so,
+ * and when Spotify isn't already on its way back, the whole strip asks it again.
+ */
+@Composable
+private fun ReconnectBanner(connecting: Boolean, onReconnect: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(26.dp))
+            .background(RideColors.SurfaceHigh)
+            .clickable(enabled = !connecting, onClick = onReconnect)
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            if (connecting) "Reconnecting to Spotify…" else "Spotify isn't connected.",
+            color = RideColors.Muted,
+            fontSize = 15.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (!connecting) {
+            Text("Reconnect", color = RideColors.Accent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        }
+    }
+}
+
 /** The row at the end of a long list that fetches its next page. */
 @Composable
-private fun MoreRow(more: More, shown: Int, total: Int, onClick: () -> Unit) {
+private fun MoreRow(more: More, shown: Int, total: Int, enabled: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
             .fillMaxWidth()
-            .clickable(enabled = more != More.LOADING, onClick = onClick)
+            .clickable(enabled = enabled && more != More.LOADING, onClick = onClick)
             .heightIn(min = 72.dp)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center,

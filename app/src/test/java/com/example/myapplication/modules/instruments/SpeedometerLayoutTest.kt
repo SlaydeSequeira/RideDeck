@@ -2,6 +2,7 @@ package com.example.myapplication.modules.instruments
 
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -28,6 +29,14 @@ class SpeedometerLayoutTest {
         assertEquals(SpeedometerForm.STRIP, speedometerForm(77.dp, 134.dp))
         assertEquals(SpeedometerForm.STRIP, speedometerForm(88.dp, 127.dp))
         assertEquals(SpeedometerForm.DIAL, speedometerForm(99.dp, 103.dp)) // 2 x 2 on a 320 dp phone
+    }
+
+    /** Beside the number, the unit left the speed about 17 dp of a strip under the settings button. */
+    @Test
+    fun narrowStripsSetTheUnitBesideTheBars() {
+        assertTrue(speedometerStripStacked(77.dp)) // 2 columns under the settings button
+        assertTrue(speedometerStripStacked(90.dp)) // the same in landscape
+        assertFalse(speedometerStripStacked(129.dp)) // 2 x 1 elsewhere keeps the unit by the number
     }
 
     @Test

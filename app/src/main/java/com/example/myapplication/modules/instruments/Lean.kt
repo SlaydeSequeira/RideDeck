@@ -89,8 +89,21 @@ private const val LEAN_MIN_SPEED_MPS = 3.0f
 
 private const val LEAN_SMOOTHING_S = 0.4f
 
-/** The accelerometer is averaged over about this long to find the bike's own up, as the phone is mounted. */
-private const val LEAN_UP_AVERAGE_S = 4f
+/** The bike's own up, as the phone is mounted, starts as a plain mean of the accelerometer over this long... */
+private const val LEAN_UP_SETTLE_S = 4f
+
+/**
+ * ...then follows it this slowly. The phone is clamped to the bike, so that up never really moves, and
+ * a quick average is tipped back by braking (20° in a hard stop), which makes the roll into the next
+ * corner count as turning and the lean read far too high.
+ */
+private const val LEAN_UP_AVERAGE_S = 30f
+
+/** A speed worked out from two positions is only trusted when both are at least this precise. */
+private const val LEAN_DERIVED_ACCURACY_M = 15f
+
+/** Faster than this, a speed worked out from two positions is a jump in a rough fix, not riding. */
+private const val LEAN_DERIVED_SPEED_MAX_MPS = 70f
 
 /** No estimate is ever reported past this; sin(65°) is the same limit for the gyroscope sum. */
 private const val LEAN_LIMIT_DEG = 65f
@@ -147,7 +160,6 @@ private fun LeanTile(estimator: LeanEstimator) {
         degrees < 0 -> "${-degrees}° R"
         else -> "0°"
     }
-    val note = if (estimator.fromGps) "estimated · GPS" else "estimated"
     val maxLeft = estimator.maxLeftDeg.roundToInt()
     val maxRight = estimator.maxRightDeg.roundToInt()
     val spoken = buildString {
@@ -172,7 +184,7 @@ private fun LeanTile(estimator: LeanEstimator) {
         val captionLine = with(LocalDensity.current) { 11.sp.toDp() } * 1.2f
         val angleLine = with(LocalDensity.current) { 17.sp.toDp() } * 1.2f
         // Beside the gauge, the furthest angles need their caption, both angles and a reset button.
-        val columnFits = room >= captionLine + angleLine * 2 + 28.dp
+        val columnFits = room >= captionLine + angleLine * 2 + 44.dp
         // Under it they take 50 dp, so only where that leaves the gauge room for a number that can be
         // read at a glance. Without them the amber notches on the arc still mark the furthest angles.
         val barFits = room >= 78.dp + captionLine
@@ -188,14 +200,14 @@ private fun LeanTile(estimator: LeanEstimator) {
             Row(Modifier.fillMaxSize().padding(pad), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(Modifier.weight(1f).fillMaxHeight()) {
                     if (h >= 150.dp) ModuleLabel("Lean angle", Modifier.padding(bottom = 4.dp))
-                    LeanGauge(estimator, reading, note, Modifier.weight(1f).fillMaxWidth())
+                    LeanGauge(estimator, reading, Modifier.weight(1f).fillMaxWidth())
                 }
                 LeanMaxColumn(maxLeft, maxRight, estimator::reset, Modifier.width(60.dp).fillMaxHeight())
             }
         } else {
             Column(Modifier.fillMaxSize().padding(pad), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (h >= 170.dp) ModuleLabel("Lean angle")
-                LeanGauge(estimator, reading, note, Modifier.weight(1f).fillMaxWidth())
+                LeanGauge(estimator, reading, Modifier.weight(1f).fillMaxWidth())
                 if (barFits) {
                     LeanMaxBar(maxLeft, maxRight, showSides = w >= 170.dp, showCaption = captionFits, onReset = estimator::reset)
                 }
@@ -209,7 +221,7 @@ private fun LeanTile(estimator: LeanEstimator) {
  * the arc; given the height, it sits clear below it and can be larger.
  */
 @Composable
-private fun LeanGauge(estimator: LeanEstimator, reading: String, note: String, modifier: Modifier) {
+private fun LeanGauge(estimator: LeanEstimator, reading: String, modifier: Modifier) {
     BoxWithConstraints(modifier) {
         val w = maxWidth
         val h = maxHeight
@@ -222,28 +234,38 @@ private fun LeanGauge(estimator: LeanEstimator, reading: String, note: String, m
         val clear = h - noteHeight - arcBottom >= 28.dp
         val numberTop = if (clear) arcBottom + 2.dp else stroke * 1.5f + 4.dp
         val numberWidth = if (clear) w else radius * 1.732f * 0.62f
+        // Tucked inside the arc of a small tile there is only room for the short form, which still says GPS.
+        val note = when {
+            !estimator.fromGps -> "estimated"
+            clear -> "estimated · GPS"
+            else -> "GPS est."
+        }
 
         LeanArc(estimator, radius, stroke, Modifier.fillMaxSize())
-        Column(
-            Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = numberTop)
-                .width(numberWidth)
-                .height((h - numberTop).coerceAtLeast(0.dp)),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            FitText(
-                text = reading,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                color = if (estimator.live) RideColors.OnSurface else RideColors.Muted,
-            )
-            Text(
-                text = note,
-                color = RideColors.Muted,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+        // "45°" has no letter to set its direction, so a right-to-left language would show "°45".
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Column(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = numberTop)
+                    .width(numberWidth)
+                    .height((h - numberTop).coerceAtLeast(0.dp)),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                FitText(
+                    text = reading,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    color = if (estimator.live) RideColors.OnSurface else RideColors.Muted,
+                )
+                Text(
+                    text = note,
+                    color = RideColors.Muted,
+                    // Smaller with a large system font rather than cut short.
+                    autoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = 11.sp, stepSize = 0.5.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -347,21 +369,24 @@ private fun LeanMaxBar(maxLeft: Int, maxRight: Int, showSides: Boolean, showCapt
 /** For wide tiles: the furthest angles in a column down the right, with the reset button under them. */
 @Composable
 private fun LeanMaxColumn(maxLeft: Int, maxRight: Int, onReset: () -> Unit, modifier: Modifier) {
-    Column(modifier, horizontalAlignment = Alignment.End) {
-        ModuleLabel("Max")
-        LeanMaxValue("L", maxLeft, sideFirst = true)
-        LeanMaxValue("R", maxRight, sideFirst = true)
-        Spacer(Modifier.weight(1f))
-        Box(
-            Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .background(RideColors.SurfaceHigh)
-                .clickable(role = Role.Button, onClick = onReset)
-                .semantics { contentDescription = "Reset the furthest lean angles" },
-            contentAlignment = Alignment.Center,
-        ) {
-            LeanResetIcon(RideColors.OnSurface, Modifier.size(20.dp))
+    // As along the bar: a right-to-left language would show "°45" and move L and R to the other side.
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Column(modifier, horizontalAlignment = Alignment.End) {
+            ModuleLabel("Max")
+            LeanMaxValue("L", maxLeft, sideFirst = true)
+            LeanMaxValue("R", maxRight, sideFirst = true)
+            Spacer(Modifier.weight(1f))
+            Box(
+                Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(RideColors.SurfaceHigh)
+                    .clickable(role = Role.Button, onClick = onReset)
+                    .semantics { contentDescription = "Reset the furthest lean angles" },
+                contentAlignment = Alignment.Center,
+            ) {
+                LeanResetIcon(RideColors.OnSurface, Modifier.size(20.dp))
+            }
         }
     }
 }
@@ -444,7 +469,7 @@ private fun LeanResetIcon(tint: Color, modifier: Modifier) {
  * turn, the further over it has to be.
  *
  * Turn rate comes from the gyroscope where there is one, measured about the
- * bike's own up: the accelerometer averaged over a few seconds, which for the
+ * bike's own up: the accelerometer averaged over half a minute, which for the
  * reason above points straight up through the bike, leaned over or not. That
  * works however the phone is mounted, and because that up leans with the bike
  * the sum is lean = asin(speed x rate / g). Android's gravity sensor won't do
@@ -460,7 +485,11 @@ private fun LeanResetIcon(tint: Color, modifier: Modifier) {
 private class LeanEstimator(context: Context) : SensorEventListener {
 
     private val manager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-    private val gyroscope: Sensor? = manager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+    // Some phones without a gyroscope chip offer a "virtual" one worked out from the compass, which the
+    // bike's steel and engine throw off. The GPS course is the better guess on those.
+    private val gyroscope: Sensor? = manager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.takeUnless {
+        "virtual" in it.name.orEmpty().lowercase() || "virtual" in it.vendor.orEmpty().lowercase()
+    }
     private val accelerometer: Sensor? = manager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val prefs = context.getSharedPreferences(LEAN_PREFS, Context.MODE_PRIVATE)
 
@@ -485,6 +514,7 @@ private class LeanEstimator(context: Context) : SensorEventListener {
     private var listening = false
     private val felt = FloatArray(3)
     private var feltCount = 0
+    private var feltSeconds = 0f
     private var lastFeltNanos = 0L
     private val up = FloatArray(3)
     private var upKnown = false
@@ -494,6 +524,7 @@ private class LeanEstimator(context: Context) : SensorEventListener {
     private var speedAtMs = 0L
     private var lastFixAtMs = 0L
     private var lastPoint: GeoPoint? = null
+    private var lastAccuracyM: Float? = null
     private var lastCourseDeg: Float? = null
     private var lastCourseAtMs = 0L
 
@@ -525,6 +556,7 @@ private class LeanEstimator(context: Context) : SensorEventListener {
         // The phone may be mounted another way round by the time it starts again.
         upKnown = false
         feltCount = 0
+        feltSeconds = 0f
         lastFeltNanos = 0L
         lastGyroNanos = 0L
         savePeaks()
@@ -551,6 +583,8 @@ private class LeanEstimator(context: Context) : SensorEventListener {
             smoothed = 0f
             if (leanDeg != 0f) leanDeg = 0f
         }
+        // Not only when the dashboard goes away: a crash or a flat battery would lose the whole ride's furthest angles.
+        if (peaksUnsaved) savePeaks()
     }
 
     /**
@@ -574,19 +608,28 @@ private class LeanEstimator(context: Context) : SensorEventListener {
         }
         val sinceLast = if (lastFixAtMs == 0L) 0f else (fix.elapsedRealtimeMs - lastFixAtMs) / 1000f
         val previousPoint = lastPoint
+        val previousAccuracy = lastAccuracyM
         lastFixAtMs = fix.elapsedRealtimeMs
         lastPoint = fix.point
+        lastAccuracyM = fix.accuracyM
 
         val byGps = simulated || !listening
         if (byGps != fromGps) fromGps = byGps
 
         if (fix.ageMs > LEAN_SPEED_FRESH_MS) return // left over from before the app opened: not the speed now
-        val speed = fix.speedMps
-            ?: if (previousPoint != null && sinceLast in 0.3f..3f) {
-                (distanceMeters(previousPoint, fix.point) / sinceLast).toFloat()
-            } else {
-                return
-            }
+        // Satellite fixes come with their own speed. One without is usually from Wi-Fi or the phone network,
+        // indoors or before the satellites are found, and can jump 30 m in a second: worked out from such a
+        // pair, the speed is made up, and any turn of the phone would then read as a lean far over.
+        val derived = if (
+            fix.speedMps == null && previousPoint != null && sinceLast in 0.3f..3f &&
+            previousAccuracy != null && previousAccuracy <= LEAN_DERIVED_ACCURACY_M &&
+            fix.accuracyM != null && fix.accuracyM <= LEAN_DERIVED_ACCURACY_M
+        ) {
+            (distanceMeters(previousPoint, fix.point) / sinceLast).toFloat().takeIf { it <= LEAN_DERIVED_SPEED_MAX_MPS }
+        } else {
+            null
+        }
+        val speed = fix.speedMps ?: derived ?: return
         speedMps = speed
         speedAtMs = fix.elapsedRealtimeMs
         if (!live) live = true
@@ -616,8 +659,8 @@ private class LeanEstimator(context: Context) : SensorEventListener {
         when (event.sensor?.type) {
             Sensor.TYPE_ACCELEROMETER -> {
                 // At rest this points away from the ground, and in a balanced corner straight up
-                // through the bike. Averaged over a few seconds, which evens out engine vibration and
-                // bumps and keeps braking from tipping it far, it is the bike's own up as this phone is mounted.
+                // through the bike. Averaged over long enough to even out engine vibration, bumps and
+                // braking, it is the bike's own up as this phone is mounted.
                 val x = values[0]
                 val y = values[1]
                 val z = values[2]
@@ -625,8 +668,10 @@ private class LeanEstimator(context: Context) : SensorEventListener {
                 val seconds = if (lastFeltNanos == 0L) 0f else ((event.timestamp - lastFeltNanos) / 1e9f).coerceIn(0f, 0.25f)
                 lastFeltNanos = event.timestamp
                 feltCount++
-                // A plain mean of the first few seconds, then a running average that lets the oldest go.
-                val share = maxOf(1f / feltCount, 1f - exp(-seconds / LEAN_UP_AVERAGE_S))
+                feltSeconds += seconds
+                // A plain mean of the first few seconds, so there is an up to work from straight away,
+                // then a slow running average that lets the oldest go.
+                val share = if (feltSeconds < LEAN_UP_SETTLE_S) 1f / feltCount else 1f - exp(-seconds / LEAN_UP_AVERAGE_S)
                 felt[0] += (x - felt[0]) * share
                 felt[1] += (y - felt[1]) * share
                 felt[2] += (z - felt[2]) * share

@@ -91,7 +91,13 @@ internal fun StepCapsule(
 ) {
     BoxWithConstraints(modifier.height(height).clip(CircleShape).background(STEP_FILL)) {
         val width = maxWidth
-        val end = maxOf(height * 1.05f, STEP_END_MIN)
+        // Ends grow with the capsule's height, but never so far that a tall, narrow tile loses
+        // the value between them: they give up width to it down to their own least.
+        val end = if (reading != null) {
+            maxOf(minOf(height * 1.05f, (width - STEP_READING_MIN) / 2), STEP_END_MIN)
+        } else {
+            maxOf(height * 1.05f, STEP_END_MIN)
+        }
         val middle = width - end * 2
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
             if (reading != null && middle >= STEP_READING_MIN) {

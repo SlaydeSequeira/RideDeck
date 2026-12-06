@@ -40,6 +40,24 @@ class DaylightTest {
         assertEquals(listOf("Lights on"), view.details)
     }
 
+    /**
+     * Trondheim on 19 July: tonight the sun sets at about 22:54 summer time but stays above 6°
+     * under the horizon. The next dark is the night after, a day away, and the afternoon said
+     * "Dark 01:08" as if it were tonight's.
+     */
+    @Test
+    fun noDarkWhenTheNextDarkIsTomorrowNight() {
+        // 13:30 summer time on 19 July.
+        val view = daylightView(utc("2026-07-19T11:30:00Z"), 63.43, 10.39, time)
+        assertEquals("Sunset in", view.caption)
+        assertEquals(1, view.details.size)
+        assertTrue(view.details.toString(), view.details.none { it.startsWith("Dark") })
+        assertTrue(view.spoken, "Dark" !in view.spoken)
+        // A day later dark does come tonight, a little after 01:00.
+        val next = daylightView(utc("2026-07-20T11:30:00Z"), 63.43, 10.39, time)
+        assertTrue(next.details.toString(), next.details.any { it.startsWith("Dark 2026-07-20T23:0") })
+    }
+
     /** Where it does get dark, dusk and dawn are as before. */
     @Test
     fun ordinaryDuskAndDawn() {

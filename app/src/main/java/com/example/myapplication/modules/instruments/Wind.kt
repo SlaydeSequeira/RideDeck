@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.myapplication.core.RideServices
 import com.example.myapplication.core.UnitSystem
+import com.example.myapplication.core.distanceMeters
 import com.example.myapplication.core.speed
 import com.example.myapplication.modules.DetailLine
 import com.example.myapplication.modules.FitText
@@ -88,6 +89,12 @@ private const val WIND_SIDE_WARN_MPS = 8.3
 
 /** ...and from here they can push it across a lane (about 50 km/h). */
 private const val WIND_SIDE_DANGER_MPS = 13.9
+
+/**
+ * Wind fetched further away than this is from somewhere else. The report's place is rounded to
+ * about a kilometre and a refresh is asked for from 5 km on, so this leaves room for a few failed ones.
+ */
+private const val WIND_NEAR_M = 25_000.0
 
 /** Below this the wind is too light to be worth splitting up. */
 private const val WIND_CALM_MPS = 1.0
@@ -131,14 +138,21 @@ fun WindModule(services: RideServices, modifier: Modifier = Modifier) {
     val location = rideLocation(services)
     val units = services.settings.units
     val fix = location.fix
-    if (fix != null) SideEffect { weather.onPosition(fix.point) }
+    // The Fix, not its point: the service skips a reading kept from hours ago (from before the
+    // app went to the background) instead of fetching the weather of a place long left.
+    if (fix != null) SideEffect { weather.onPosition(fix) }
 
     // Looked at twice a minute, so that wind too old to show is dropped on time, and a refresh is
     // asked for, even while no new position comes in (no signal indoors, or location not allowed).
     val tick by senseClock(30_000L)
     val latest = weather.report
     val ageMs = remember(tick, latest) { latest?.let { weatherAgeMs(it) } ?: 0L }
-    val report = latest?.takeIf { ageMs in 0 until WEATHER_TOO_OLD_MS }
+    // Wind from somewhere the rider has left is not the wind on the bike. With no data signal the
+    // last report stays (even the one saved at home before the ride), and it was split against the
+    // heading here, colouring a crosswind that wasn't there. Without a fix there is nothing to split
+    // it against, so it is kept.
+    val near = latest == null || fix == null || distanceMeters(latest.at, fix.point) <= WIND_NEAR_M
+    val report = latest?.takeIf { ageMs in 0 until WEATHER_TOO_OLD_MS && near }
     val windMps = report?.windMps
     val fromDeg = report?.windFromDeg
     val split = remember { booleanArrayOf(false) }
@@ -204,20 +218,24 @@ fun WindModule(services: RideServices, modifier: Modifier = Modifier) {
 }
 
 internal fun windView(speedMps: Double, gustMps: Double?, fromDeg: Double, headingDeg: Double?): WindView {
+    // The forecast's mean and gust are read separately and can come from different models, so the
+    // gust is sometimes below the mean. That means no gust worth the name: kept, the warning colour
+    // was judged on less than the steady side wind, and the big reading sat under its "Steady" line.
+    val gust = gustMps?.takeIf { it > speedMps }
     if (headingDeg == null || speedMps < WIND_CALM_MPS) {
-        return WindView(speedMps, gustMps, fromDeg, headingDeg?.let { relative(fromDeg, it) }, null, null, null, null)
+        return WindView(speedMps, gust, fromDeg, headingDeg?.let { relative(fromDeg, it) }, null, null, null, null)
     }
     val relative = relative(fromDeg, headingDeg)
     val radians = Math.toRadians(relative)
     val side = speedMps * sin(radians) // positive: from the right
     return WindView(
         speedMps = speedMps,
-        gustMps = gustMps,
+        gustMps = gust,
         fromDeg = fromDeg,
         relativeDeg = relative,
         headMps = speedMps * cos(radians),
         sideMps = abs(side),
-        sideGustMps = gustMps?.let { abs(it * sin(radians)) },
+        sideGustMps = gust?.let { abs(it * sin(radians)) },
         sideFrom = if (side >= 0) "right" else "left",
     )
 }

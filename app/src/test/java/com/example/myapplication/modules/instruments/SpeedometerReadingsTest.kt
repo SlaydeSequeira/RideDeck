@@ -99,6 +99,70 @@ class SpeedometerReadingsTest {
         assertTrue("worked out $worked", worked != null && worked > 20f && worked < 25f)
     }
 
+    /**
+     * A receiver that sends positions twice a second without a speed: each half-second hop sits
+     * inside its 12 m wander, so measured hop by hop it read 0 at 36 km/h.
+     */
+    @Test
+    fun fastPositionsWithoutASpeedAreMeasuredOverASecond() {
+        val readings = SpeedometerReadings()
+        assertNull(readings.speedOf(fix(home, 1_000L, accuracyM = 12f)))
+        assertNull(readings.speedOf(fix(north(5.0), 1_500L, accuracyM = 12f)))
+        assertEquals(10f, readings.speedOf(fix(north(10.0), 2_000L, accuracyM = 12f))!!, 0.05f)
+        // In between, the last speed holds rather than dropping to 0.
+        assertEquals(10f, readings.speedOf(fix(north(15.0), 2_500L, accuracyM = 12f))!!, 0.05f)
+        assertEquals(10f, readings.speedOf(fix(north(20.0), 3_000L, accuracyM = 12f))!!, 0.05f)
+    }
+
+    /** Ten positions a second came closer together than any hop was measured over, so the tile never showed a speed. */
+    @Test
+    fun aTenHertzReceiverWithoutASpeedStillGivesOne() {
+        val readings = SpeedometerReadings()
+        var speed: Float? = null
+        for (i in 0..12) speed = readings.speedOf(fix(north(i * 1.5), 1_000L + i * 100L))
+        assertEquals(15f, speed!!, 0.05f)
+    }
+
+    /** Positions bouncing about indoors give speeds worked out from them; those never set the top speed. */
+    @Test
+    fun workedOutSpeedsDoNotMoveTheTopSpeed() {
+        val readings = SpeedometerReadings()
+        val bike = Vehicle.BICYCLE
+        val kmh = UnitSystem.METRIC
+        readings.fullScale(bike, kmh, 80f, reported = false)
+        assertEquals(60f, readings.fullScale(bike, kmh, 80f, reported = false), 0f)
+        assertEquals(0f, readings.peak, 0f)
+        // Nor does one the phone measured, paired with a worked-out one before it.
+        readings.fullScale(bike, kmh, 81f, reported = true)
+        assertEquals(0f, readings.peak, 0f)
+        assertEquals(80f, readings.fullScale(bike, kmh, 70f, reported = true), 0f)
+        assertEquals(70f, readings.peak, 0f)
+    }
+
+    /** A mock-location app or a glitching chip can report an absurd speed twice in a row. */
+    @Test
+    fun speedsNoRoadAllowsDoNotMoveTheTopSpeed() {
+        val readings = SpeedometerReadings()
+        val bike = Vehicle.MOTORCYCLE
+        val kmh = UnitSystem.METRIC
+        readings.fullScale(bike, kmh, 5_000f)
+        assertEquals(160f, readings.fullScale(bike, kmh, 5_000f), 0f)
+        assertEquals(0f, readings.peak, 0f)
+    }
+
+    /** The demo ride's made-up speeds must not stay on the dial as the top speed of the real ride after it. */
+    @Test
+    fun theDemoRidesTopSpeedGoesWithIt() {
+        val readings = SpeedometerReadings()
+        val bike = Vehicle.BICYCLE
+        val kmh = UnitSystem.METRIC
+        readings.fullScale(bike, kmh, 47f, simulated = true)
+        readings.fullScale(bike, kmh, 47f, simulated = true)
+        assertEquals(47f, readings.peak, 0f)
+        readings.fullScale(bike, kmh, 0f, simulated = false)
+        assertEquals(0f, readings.peak, 0f)
+    }
+
     @Test
     fun changingUnitsStartsTheTopSpeedAgain() {
         val readings = SpeedometerReadings()

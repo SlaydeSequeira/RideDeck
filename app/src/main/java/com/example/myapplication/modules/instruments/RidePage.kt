@@ -33,6 +33,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -255,17 +256,24 @@ private fun PastRideCard(ride: RideRecord, units: UnitSystem, modifier: Modifier
             RideReading(distance.value, distance.unit, 30.sp)
         }
         Spacer(Modifier.height(12.dp))
-        PageFigures(
-            listOf(
-                PageFigure("Time", formatDuration(ride.rideMs)),
-                PageFigure("Avg", units.speed(ride.averageSpeedMps)),
-                PageFigure("Top", units.speed(ride.topSpeedMps)),
-                PageFigure("Climb", ride.climbM?.let { units.altitude(it) }),
-            ),
-            columns = 4,
-            valueSize = 19.sp,
-            rowGap = 0.dp,
-        )
+        val valueSize = 19.sp
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            // Four to a line need about 3.3 times the figure's size each ("1:02:03", "48 km/h").
+            // With a large system font that no longer fits and the figures were cut short, so
+            // they go two to a line instead; the rider's font setting is kept.
+            val fourAcross = maxWidth / 4 >= with(LocalDensity.current) { valueSize.toDp() } * 3.3f
+            PageFigures(
+                listOf(
+                    PageFigure("Time", formatDuration(ride.rideMs)),
+                    PageFigure("Avg", units.speed(ride.averageSpeedMps)),
+                    PageFigure("Top", units.speed(ride.topSpeedMps)),
+                    PageFigure("Climb", ride.climbM?.let { units.altitude(it) }),
+                ),
+                columns = if (fourAcross) 4 else 2,
+                valueSize = valueSize,
+                rowGap = if (fourAcross) 0.dp else 8.dp,
+            )
+        }
     }
 }
 

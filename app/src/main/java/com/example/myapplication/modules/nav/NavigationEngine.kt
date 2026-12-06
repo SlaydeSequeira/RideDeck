@@ -75,6 +75,9 @@ internal class NavigationEngine(private val services: RideServices) : RouteSourc
     private val earlyCallsMade = HashSet<Int>()
     private val finalCallsMade = HashSet<Int>()
 
+    /** Whether this route has said why it has no position to start from. */
+    private var positionProblemSaid = false
+
     private var fixJob: Job? = null
     private var routeJob: Job? = null
 
@@ -208,6 +211,7 @@ internal class NavigationEngine(private val services: RideServices) : RouteSourc
         offRouteFixes = 0
         rerouteAnnounced = false
         rerouteWaitMs = REROUTE_WAIT_MS
+        positionProblemSaid = false
         earlyCallsMade.clear()
         finalCallsMade.clear()
         _guidance.value = null
@@ -222,7 +226,10 @@ internal class NavigationEngine(private val services: RideServices) : RouteSourc
         if (fix == null) {
             // A first route waits here and is asked for as soon as a good position arrives, see
             // onFix. A reroute just tries again with a later reading.
-            if (!reroute) _state.value = NavState.WaitingForFix
+            if (!reroute) {
+                _state.value = NavState.WaitingForFix
+                sayWhyNoPosition()
+            }
             return
         }
         routeJob?.cancel()
@@ -284,7 +291,28 @@ internal class NavigationEngine(private val services: RideServices) : RouteSourc
             rerouteWaitMs = min(rerouteWaitMs * 2, REROUTE_WAIT_MAX_MS)
             return
         }
-        _state.value = NavState.Failed((error as? RoutingFailure)?.message ?: "Couldn't work out a route.")
+        val message = (error as? RoutingFailure)?.message ?: "Couldn't work out a route."
+        _state.value = NavState.Failed(message)
+        // Said as well as shown: a route started from a share, in a layout with no navigation or
+        // map tile, fails with nothing on screen, and the rider would ride off waiting for turns.
+        voice.say("Couldn't start the route. $message", urgent = true)
+    }
+
+    /**
+     * Says, once a route, when no position will come by itself: without precise location, or with
+     * the phone's Location switched off. The navigation tile shows why, but a layout may have none.
+     */
+    private fun sayWhyNoPosition() {
+        if (positionProblemSaid) return
+        val location = services.location
+        val problem = when {
+            !location.permissionGranted.value || !location.precise.value ->
+                "Navigation needs precise location. Open RideDeck to allow it."
+            !location.locationOn.value -> "Navigation needs location. Turn on Location in the phone's settings."
+            else -> return
+        }
+        positionProblemSaid = true
+        voice.say(problem, urgent = true)
     }
 
     // --------------------------------------------------------------- guidance

@@ -101,6 +101,14 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
     private var previousSpeedReported = false
     private var rejected = 0
 
+    /**
+     * Set when a running ride was picked up after the app had been gone a while
+     * without pausing it. Some phones (Xiaomi, Oppo, Vivo) kill an app swiped from
+     * Recents without telling it, so the ride may have sat at home the whole time
+     * rather than being ridden. The first good position settles which it was.
+     */
+    private var pendingGap: PendingGap? = null
+
     private val job: Job
 
     init {
@@ -108,6 +116,14 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
         // Posted rather than run at once: this object is first asked for while a tile is
         // being composed, and readings must not start changing state in the middle of that.
         job = services.scope.launch(Dispatchers.Main) {
+            if (pendingGap != null) {
+                launch {
+                    // No position to go by (GPS off, indoors): don't count hours that may
+                    // never have been ridden. The rider can resume if they were riding.
+                    delay(GAP_CHECK_TIMEOUT_MS)
+                    if (pendingGap != null) treatGapAsStopped()
+                }
+            }
             launch {
                 services.location.fix.collect { fix ->
                     if (fix != null) {
@@ -124,7 +140,9 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
             }
             while (isActive) {
                 delay(SAVE_EVERY_MS)
-                if (phase == RideSessionPhase.RUNNING) save()
+                // Not while the gap is unsettled: saving would stamp it over, and a second
+                // kill before it is settled would then count the whole gap after all.
+                if (phase == RideSessionPhase.RUNNING && pendingGap == null) save()
             }
         }
     }
@@ -145,6 +163,7 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
         startedAtMs = System.currentTimeMillis()
         bankedMs = 0L
         stretchStartedAt = SystemClock.elapsedRealtime()
+        pendingGap = null
         forgetPosition()
         phase = RideSessionPhase.RUNNING
         save()
@@ -152,6 +171,12 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
 
     fun pause() {
         if (phase != RideSessionPhase.RUNNING) return
+        // Paused before a position could tell whether the time away was ridden: the clock
+        // stops where the app last saw the ride, as it does when no position comes at all.
+        if (pendingGap != null) {
+            treatGapAsStopped()
+            return
+        }
         bankedMs += (SystemClock.elapsedRealtime() - stretchStartedAt).coerceAtLeast(0L)
         forgetPosition() // whatever happens during the pause is not part of the ride
         phase = RideSessionPhase.PAUSED
@@ -168,6 +193,8 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
 
     /** Ends the ride, keeps its totals on show and adds it to the list of past rides. */
     fun finish() {
+        // Ended before a position settled the time away: leave out what may not have been ridden.
+        if (phase == RideSessionPhase.RUNNING && pendingGap != null) treatGapAsStopped()
         when (phase) {
             RideSessionPhase.RUNNING -> {
                 countClimb() // pick up the last bit of climbing before the clock stops
@@ -227,6 +254,7 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
         climbKnown = false
         startedAtMs = 0L
         bankedMs = 0L
+        pendingGap = null
         forgetPosition()
         phase = RideSessionPhase.IDLE
         runCatching { prefs.edit { clear() } }
@@ -235,7 +263,43 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
     override fun close() {
         job.cancel()
         services.needsBackground(BACKGROUND_KEY, null)
-        if (phase == RideSessionPhase.RUNNING) save()
+        if (phase == RideSessionPhase.RUNNING && pendingGap == null) save()
+    }
+
+    /**
+     * Settles the time the app was away as not ridden: the clock is put back to
+     * where it stood at the last save, and the ride waits, paused, for the rider.
+     */
+    private fun treatGapAsStopped() {
+        val gap = pendingGap ?: return
+        pendingGap = null
+        if (phase != RideSessionPhase.RUNNING) return
+        bankedMs += (gap.savedWall - gap.stretchWall).coerceAtLeast(0L)
+        forgetPosition()
+        phase = RideSessionPhase.PAUSED
+        save()
+    }
+
+    /**
+     * Looks at the first good position after a gap: still near where the ride was
+     * last seen means the bike went nowhere, so the gap is left out. Returns true
+     * when that paused the ride.
+     */
+    private fun settleGap(fix: Fix, accuracy: Float): Boolean {
+        val from = anchor
+        if (from == null || from.simulated != fix.simulated) {
+            // Nothing to compare with (the demo ride was switched on or off): carry on as before.
+            pendingGap = null
+            return false
+        }
+        val moved = distanceMeters(from.point, fix.point)
+        if (moved <= max(GAP_STILL_M, accuracy * 3.0)) {
+            treatGapAsStopped()
+            return true
+        }
+        // Somewhere else now: the gap was ridden, and the straight line to here is counted as usual.
+        pendingGap = null
+        return false
     }
 
     private fun forgetPosition() {
@@ -261,6 +325,7 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
         if (fix.ageMs > FRESH_MS) return // left over from before, not a new reading
         val accuracy = fix.accuracyM ?: 0f
         if (accuracy > MAX_ACCURACY_M) return
+        if (pendingGap != null && settleGap(fix, accuracy)) return
         val seen = lastSeen
         if (seen != null && fix.elapsedRealtimeMs <= seen.atMs) return
 
@@ -417,11 +482,22 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
             val nowElapsed = SystemClock.elapsedRealtime()
             val stretchWall = prefs.getLong(KEY_STRETCH_WALL, nowWall)
             val savedWall = prefs.getLong(KEY_SAVED_WALL, nowWall)
-            if (stretchWall <= savedWall && savedWall <= nowWall && nowWall - savedWall <= ABANDONED_AFTER_MS) {
+            val sane = stretchWall <= savedWall && savedWall <= nowWall
+            if (sane && nowWall - savedWall <= ABANDONED_AFTER_MS) {
                 // Still the same ride. Its clock kept running while the app was away.
                 stretchStartedAt = nowElapsed - (nowWall - stretchWall)
                 restoreAnchor(nowWall, nowElapsed)
                 phase = RideSessionPhase.RUNNING
+                if (nowWall - savedWall > GAP_CHECK_FROM_MS) {
+                    // Away long enough that it matters whether the bike was ridden. Without a
+                    // last position there is nothing to tell by, so it is treated as not ridden.
+                    if (anchor != null) {
+                        pendingGap = PendingGap(savedWall = savedWall, stretchWall = stretchWall)
+                    } else {
+                        bankedMs += savedWall - stretchWall
+                        phase = RideSessionPhase.PAUSED
+                    }
+                }
             } else {
                 // The phone's clock was changed, or the ride was left running for half
                 // a day. Keep what was measured up to the last save and let the rider
@@ -449,6 +525,9 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
     /** A position and when it was taken, on the SystemClock.elapsedRealtime clock. */
     private class Sample(val point: GeoPoint, val atMs: Long, val simulated: Boolean)
 
+    /** The last save before a gap, and when the stretch then running began, both as time of day. */
+    private class PendingGap(val savedWall: Long, val stretchWall: Long)
+
     companion object {
         private const val BACKGROUND_KEY = "ride"
 
@@ -456,6 +535,12 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
         fun savedAsRunning(context: Context): Boolean = runCatching {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_PHASE, null) ==
                 RideSessionPhase.RUNNING.name
+        }.getOrDefault(false)
+
+        /** True when a ride was running or paused, not yet ended, as the app last closed. */
+        fun savedInProgress(context: Context): Boolean = runCatching {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_PHASE, null) in
+                setOf(RideSessionPhase.RUNNING.name, RideSessionPhase.PAUSED.name)
         }.getOrDefault(false)
 
         private const val PREFS = "ride_session"
@@ -500,6 +585,15 @@ internal class RideSession(private val services: RideServices) : AutoCloseable {
         private const val MIN_MOVING_FOR_AVERAGE_MS = 3_000L
         private const val SAVE_EVERY_MS = 5_000L
         private const val ABANDONED_AFTER_MS = 12 * 60 * 60 * 1000L
+
+        /** Away longer than this, a running ride waits for a position to tell whether the time was ridden. */
+        private const val GAP_CHECK_FROM_MS = 2 * 60 * 1000L
+
+        /** How long to wait for that position before leaving the time away out. */
+        private const val GAP_CHECK_TIMEOUT_MS = 60_000L
+
+        /** Back within this of where the ride was last seen (or three times the reading's error) is "went nowhere". */
+        private const val GAP_STILL_M = 200.0
     }
 }
 

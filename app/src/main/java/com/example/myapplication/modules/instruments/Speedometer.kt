@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
@@ -51,6 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -87,6 +89,23 @@ private const val SPEEDOMETER_STANDING_MPS = 1.0f
  */
 private const val SPEEDOMETER_SHARP_FIX_M = 15f
 
+/**
+ * A speed is worked out from two positions about a second or more apart, in seconds. Over a
+ * shorter hop the positions' own wander outweighs the distance covered, so a receiver sending
+ * several positions a second would read as standing still at riding speeds. A little under a
+ * second, so that one sending a position every second, give or take, is measured on each.
+ */
+private const val SPEEDOMETER_MEASURE_OVER_S = 0.9f
+
+/** Positions further apart than this, in seconds, are a gap in the signal, not a measure of speed. */
+private const val SPEEDOMETER_MEASURE_WITHIN_S = 5f
+
+/**
+ * About 320 km/h, the same ceiling the ride session holds its top speed to. Nothing on a road
+ * is faster, so a faster reading is a fault and never becomes the top speed.
+ */
+private const val SPEEDOMETER_MAX_MPS = 90f
+
 /** The top eighth of the scale is the red zone, as on a real instrument. */
 private const val SPEEDOMETER_RED_ZONE = 0.125f
 
@@ -102,6 +121,13 @@ private const val SPEEDOMETER_WIDE_RATIO = 2.3f
 
 /** Short tiles narrower than this stack the number over its bars; wider ones set them side by side. */
 private val SPEEDOMETER_SIDE_BY_SIDE_FROM = 170.dp
+
+/**
+ * Strips narrower than this set the unit beside the bars instead of beside the number, which
+ * then gets the whole width. A two-column tile on a 411 dp phone (129 dp) keeps the unit by
+ * the number; the same tile under the settings button (77 dp), or on a smaller phone, does not.
+ */
+private val SPEEDOMETER_STRIP_SIDE_BY_SIDE_FROM = 124.dp
 
 /** Wide tiles from this height also get the caption, the scale's numbers and the top speed. */
 private val SPEEDOMETER_SCALED_FROM = 120.dp
@@ -144,12 +170,21 @@ fun SpeedometerModule(services: RideServices, modifier: Modifier = Modifier) {
     val fix = location.fix
     // Every reading is passed through, shown or not: working out a missing speed needs the one before.
     val measured = if (fix != null) remember(fix) { readings.speedOf(fix) } else null
+    // Whether the phone measured this speed itself, rather than it being worked out from positions.
+    val reported = fix?.speedMps?.isFinite() == true
+    val simulated = fix?.simulated == true
     val shown = if (signal == RideSignal.OK && measured != null) {
         if (measured < SPEEDOMETER_STANDING_MPS) 0f else units.speedValue(measured)
     } else {
         null
     }
-    val fullScale = remember(shown, units, vehicle) { readings.fullScale(vehicle, units, shown) }
+    // Fresh positions that still give no speed (coarse Wi-Fi ones in a garage, say) are a weak
+    // signal, not a broken instrument: say so, as the gear indicator does, instead of a bare "--".
+    // The tap still follows the raw signal; a weak one has nothing to tap for either way.
+    val shownSignal = if (signal == RideSignal.OK && measured == null) RideSignal.WEAK else signal
+    val fullScale = remember(shown, units, vehicle, reported, simulated) {
+        readings.fullScale(vehicle, units, shown, reported = reported, simulated = simulated)
+    }
     val peak = readings.peak
     // Near the top of the scale the number itself turns red.
     val hot = shown != null && shown / fullScale >= 1f - SPEEDOMETER_RED_ZONE
@@ -163,32 +198,40 @@ fun SpeedometerModule(services: RideServices, modifier: Modifier = Modifier) {
 
     val number = shown?.roundToInt()?.toString() ?: "--"
     val unit = units.speedUnit
-    val spoken = if (shown != null) "Speed $number $unit" else listOfNotNull("Speed unknown.", signal.sentence).joinToString(" ")
+    val spoken = if (shown != null) "Speed $number $unit" else listOfNotNull("Speed unknown.", shownSignal.sentence).joinToString(" ")
 
+    // The unit, the warning and the scale's numbers take the room their text needs and the speed
+    // gets what is left, so a larger system font (up to 200% on Android 14) shrank the speed to a
+    // sliver, or below FitText's smallest size. Text here never grows past the size the layout was
+    // made for, as on the clock; a smaller font setting still shrinks it.
+    val density = LocalDensity.current
+    val tileDensity = remember(density) { Density(density.density, min(density.fontScale, 1f)) }
     RideTile {
-        BoxWithConstraints(
-            modifier
-                .fillMaxSize()
-                .then(
-                    if (signal.needsRider) {
-                        Modifier.clickable(
-                            onClickLabel = signal.action,
-                            role = Role.Button,
-                            onClick = location.resolve,
-                        )
-                    } else {
-                        Modifier
-                    },
-                )
-                .clearAndSetSemantics { contentDescription = spoken },
-        ) {
-            val width = maxWidth
-            val height = maxHeight
-            val reading = SpeedReading(number, unit, signal, live = shown != null, hot = hot)
-            when (speedometerForm(width, height)) {
-                SpeedometerForm.STRIP -> SpeedometerStrip(height, reading, fraction = { fraction.value })
-                SpeedometerForm.WIDE -> SpeedometerWide(width, height, reading, fullScale, peak, fraction = { fraction.value })
-                SpeedometerForm.DIAL -> SpeedometerDial(width, height, reading, fullScale, peak, fraction = { fraction.value })
+        CompositionLocalProvider(LocalDensity provides tileDensity) {
+            BoxWithConstraints(
+                modifier
+                    .fillMaxSize()
+                    .then(
+                        if (signal.needsRider) {
+                            Modifier.clickable(
+                                onClickLabel = signal.action,
+                                role = Role.Button,
+                                onClick = location.resolve,
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .clearAndSetSemantics { contentDescription = spoken },
+            ) {
+                val width = maxWidth
+                val height = maxHeight
+                val reading = SpeedReading(number, unit, shownSignal, live = shown != null, hot = hot)
+                when (speedometerForm(width, height)) {
+                    SpeedometerForm.STRIP -> SpeedometerStrip(width, height, reading, fraction = { fraction.value })
+                    SpeedometerForm.WIDE -> SpeedometerWide(width, height, reading, fullScale, peak, fraction = { fraction.value })
+                    SpeedometerForm.DIAL -> SpeedometerDial(width, height, reading, fullScale, peak, fraction = { fraction.value })
+                }
             }
         }
     }
@@ -236,59 +279,94 @@ private class SpeedReading(
 internal class SpeedometerReadings {
     private var lastFix: Fix? = null
     private var lastSpeed: Float? = null
+
+    /** The sharp position a missing speed is measured from; null until there is one to measure from. */
+    private var anchor: Fix? = null
     private var lastShown: Float? = null
+    private var lastShownReported = false
 
     /** The highest speed so far that two readings in a row agreed on, in the unit being shown. */
     var peak = 0f
         private set
-    private var peakFor: Pair<Vehicle, UnitSystem>? = null
+    private var peakFor: Triple<Vehicle, UnitSystem, Boolean>? = null
 
     /**
      * The speed for [fix] in metres per second: the phone's own figure, or one worked out
-     * from the last two positions when both are sharp enough to tell.
+     * from two sharp positions at least a second apart.
      */
     fun speedOf(fix: Fix): Float? {
-        val previous = lastFix
-        if (previous === fix) return lastSpeed
+        if (lastFix === fix) return lastSpeed
         val reported = fix.speedMps?.takeIf { it.isFinite() }
-        val speed = when {
-            reported != null -> reported
-            previous == null -> null
-            else -> {
-                val seconds = (fix.elapsedRealtimeMs - previous.elapsedRealtimeMs) / 1000f
-                val error = max(previous.accuracyM ?: Float.MAX_VALUE, fix.accuracyM ?: Float.MAX_VALUE)
-                // Only from two sharp positions, and never across the demo ride starting or
-                // stopping: its positions are in Berlin.
-                if (seconds < 0.3f || seconds > 5f || error > SPEEDOMETER_SHARP_FIX_M || previous.simulated != fix.simulated) {
-                    null
-                } else {
-                    val hop = distanceMeters(previous.point, fix.point)
-                    // A hop inside the readings' own error is noise, not movement.
-                    if (hop < max(2.0, error * 0.5)) 0f else (hop / seconds).toFloat()
-                }
-            }
-        }?.takeIf { it.isFinite() } // a faulty GPS chip, or an app faking positions, can send a speed that isn't a number
+        val worked = workedOutSpeed(fix)
+        // A faulty GPS chip, or an app faking positions, can send a speed that isn't a number.
+        val speed = (reported ?: worked)?.takeIf { it.isFinite() }
         lastFix = fix
         lastSpeed = speed
         return speed
     }
 
     /**
+     * The speed from [fix] and the anchor before it. The anchor moves on only once a second or
+     * more has passed, so a receiver that sends several positions a second is measured over a
+     * whole second rather than over hops shorter than its own wander; in between, the last
+     * speed holds.
+     */
+    private fun workedOutSpeed(fix: Fix): Float? {
+        val accuracy = fix.accuracyM ?: Float.MAX_VALUE
+        // A coarse position breaks the chain: a sharp one is never measured from a coarse one.
+        if (accuracy > SPEEDOMETER_SHARP_FIX_M) {
+            anchor = null
+            return null
+        }
+        val from = anchor
+        // Nor across the demo ride starting or stopping: its positions are in Berlin.
+        if (from == null || from.simulated != fix.simulated) {
+            anchor = fix
+            return null
+        }
+        val seconds = (fix.elapsedRealtimeMs - from.elapsedRealtimeMs) / 1000f
+        if (seconds >= 0f && seconds < SPEEDOMETER_MEASURE_OVER_S) return lastSpeed
+        anchor = fix
+        if (seconds < 0f || seconds > SPEEDOMETER_MEASURE_WITHIN_S) return null
+        val error = max(from.accuracyM ?: Float.MAX_VALUE, accuracy)
+        val hop = distanceMeters(from.point, fix.point)
+        // A hop inside the readings' own error is noise, not movement.
+        return if (hop < max(2.0, error * 0.5)) 0f else (hop / seconds).toFloat()
+    }
+
+    /**
      * The value at the end of the dial. It starts from what suits the vehicle
      * and moves up a size whenever the rider goes past it, then stays there.
+     * [reported] says the phone measured [shown] itself; [simulated] that it comes from the demo ride.
      */
-    fun fullScale(vehicle: Vehicle, units: UnitSystem, shown: Float?): Float {
-        val key = vehicle to units
+    fun fullScale(
+        vehicle: Vehicle,
+        units: UnitSystem,
+        shown: Float?,
+        reported: Boolean = true,
+        simulated: Boolean = false,
+    ): Float {
+        // The demo ride's speeds are made up: starting or stopping it starts the top speed again,
+        // so the demo's never stays on the dial through a real ride.
+        val key = Triple(vehicle, units, simulated)
         if (key != peakFor) {
             peakFor = key
             peak = 0f
             lastShown = null
+            lastShownReported = false
         }
         // Only a speed two readings in a row agree on moves the dial up and the top speed: a single
         // wild one, a GPS glitch, would otherwise leave both stretched for the rest of the ride.
+        // As for the ride's top speed, both must be the phone's own: one worked out from two
+        // positions jumps whenever a position does (indoors, say). And nothing past what a road
+        // allows counts, which also keeps "TOP" from ever showing an absurd number.
         val before = lastShown
-        if (shown != null && before != null) peak = max(peak, min(shown, before))
+        if (shown != null && before != null && reported && lastShownReported) {
+            val held = min(shown, before)
+            if (held <= units.speedValue(SPEEDOMETER_MAX_MPS)) peak = max(peak, held)
+        }
         lastShown = shown
+        lastShownReported = reported
         val metric = units == UnitSystem.METRIC
         val base = when (vehicle) {
             Vehicle.MOTORCYCLE -> if (metric) 160f else 100f
@@ -311,29 +389,52 @@ private fun speedometerHeat(along: Float): Color {
 
 /** The smallest form: the number and its unit over a row of bars that light up with speed. */
 @Composable
-private fun SpeedometerStrip(height: Dp, reading: SpeedReading, fraction: () -> Float) {
+private fun SpeedometerStrip(width: Dp, height: Dp, reading: SpeedReading, fraction: () -> Float) {
     // On a low tile (one row on a small phone, or in landscape) the bars give up some of their
     // height, so that the number keeps most of the tile and stays readable.
     val barsHeight = ((height - 18.dp) * 0.3f).coerceIn(4.dp, 14.dp)
+    // Beside the number, the unit took a fixed share of a narrow tile (two columns under the
+    // settings button) and left the speed under 20 dp wide. There the number gets the whole
+    // width and the unit moves down beside the bars.
+    val stacked = speedometerStripStacked(width)
     Column(Modifier.fillMaxSize().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 8.dp)) {
-        Row(Modifier.weight(1f).fillMaxWidth()) {
+        if (stacked) {
             FitText(
                 text = reading.number,
-                modifier = Modifier.weight(1f, fill = false).fillMaxHeight().alignByBaseline(),
+                modifier = Modifier.weight(1f).fillMaxWidth(),
                 color = reading.color,
                 weight = FontWeight.Bold,
+                alignment = Alignment.BottomStart,
             )
-            Spacer(Modifier.width(6.dp))
-            // The unit shares the number's baseline; a warning, when there is one, sits above it.
-            SpeedometerUnit(reading, 12f, Modifier.alignBy(LastBaseline))
+        } else {
+            Row(Modifier.weight(1f).fillMaxWidth()) {
+                FitText(
+                    text = reading.number,
+                    modifier = Modifier.weight(1f, fill = false).fillMaxHeight().alignByBaseline(),
+                    color = reading.color,
+                    weight = FontWeight.Bold,
+                )
+                Spacer(Modifier.width(6.dp))
+                // The unit shares the number's baseline; a warning, when there is one, sits above it.
+                SpeedometerUnit(reading, 12f, Modifier.alignBy(LastBaseline))
+            }
         }
         Spacer(Modifier.height(4.dp))
-        Box(Modifier.fillMaxWidth().height(barsHeight)) {
-            Canvas(Modifier.fillMaxSize()) { drawSpeedometerBarsFace(peakFraction = 0f, labels = null) }
-            SpeedometerBarsLit(labelled = false, fraction, Modifier.fillMaxSize())
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f).height(barsHeight)) {
+                Canvas(Modifier.fillMaxSize()) { drawSpeedometerBarsFace(peakFraction = 0f, labels = null) }
+                SpeedometerBarsLit(labelled = false, fraction, Modifier.fillMaxSize())
+            }
+            if (stacked) {
+                Spacer(Modifier.width(6.dp))
+                SpeedometerUnit(reading, 12f)
+            }
         }
     }
 }
+
+/** True when a strip [width] wide is too narrow to set the unit beside the number. */
+internal fun speedometerStripStacked(width: Dp): Boolean = width < SPEEDOMETER_STRIP_SIDE_BY_SIDE_FROM
 
 /**
  * For a wide, low tile: the number large on the left and, beside it, a bar

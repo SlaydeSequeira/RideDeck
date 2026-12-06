@@ -42,8 +42,12 @@ sealed interface SpotifyStatus {
     /** Spotify is installed but nobody is logged in to it (or it was never opened). */
     data object NotLoggedIn : SpotifyStatus
 
-    /** [message] is for the rider; [detail] is the raw error, for debugging. */
-    data class Problem(val message: String, val detail: String?) : SpotifyStatus
+    /**
+     * [message] is for the rider; [detail] is the raw error, for debugging. [openSpotifyMayHelp]
+     * marks a failure to reach Spotify at all: some phones (MIUI, ColorOS and others) won't let
+     * another app wake Spotify, and opening it by hand is then the only way through.
+     */
+    data class Problem(val message: String, val detail: String?, val openSpotifyMayHelp: Boolean = false) : SpotifyStatus
 }
 
 /** Part of a list from Spotify: [items], out of [total] in the whole list. */
@@ -97,6 +101,9 @@ class SpotifyController {
     private var remote: SpotifyAppRemote? = null
     private var subscription: Subscription<PlayerState>? = null
     private var artworkKey: String? = null
+
+    /** The cover key whose picture [artwork] holds now; it lags [artworkKey] while a new cover loads. */
+    private var artworkFor: String? = null
     private var foreground = false
 
     /** When the attempt now under way began, on the SystemClock.elapsedRealtime clock. */
@@ -185,6 +192,7 @@ class SpotifyController {
         if (track == null || uri == null) {
             nowPlaying = null
             artwork = null
+            artworkFor = null
             artworkKey = null
             return
         }
@@ -206,12 +214,35 @@ class SpotifyController {
         artworkKey = key
         if (imageUri == null || key.isNullOrEmpty()) {
             artwork = null
+            artworkFor = null
             return
         }
+        // The previous song's cover stays up while this one loads, which on a good connection is a
+        // moment: clearing it at once would flash the placeholder and send the tile's colour to blue
+        // and back on every track. A cover that is slow to come is given up on after a while.
+        mainHandler.postDelayed({
+            if (artworkKey == key && artworkFor != key) {
+                artwork = null
+                artworkFor = null
+            }
+        }, ARTWORK_PATIENCE_MS)
         remote?.imagesApi?.getImage(imageUri, Image.Dimension.LARGE)
-            ?.setResultCallback { bitmap -> if (artworkKey == key) artwork = bitmap }
-            // Better no cover than the previous song's.
-            ?.setErrorCallback { if (artworkKey == key) artwork = null }
+            ?.setResultCallback { bitmap ->
+                if (artworkKey == key) {
+                    artwork = bitmap
+                    artworkFor = key
+                }
+            }
+            ?.setErrorCallback {
+                if (artworkKey == key) {
+                    // Better no cover than the previous song's. Forgetting the key has the next
+                    // update for this song (pause, seek) ask again, so a bad moment of coverage
+                    // doesn't cost the cover for the rest of the song.
+                    artwork = null
+                    artworkFor = null
+                    artworkKey = null
+                }
+            }
     }
 
     fun togglePlayback() {
@@ -392,11 +423,15 @@ class SpotifyController {
         is UnsupportedFeatureVersionException ->
             problem("This Spotify version is too old. Update the Spotify app.", error)
         is SpotifyConnectionTerminatedException, is SpotifyDisconnectedException ->
-            problem("Lost the connection to Spotify.", error)
-        else -> problem("Couldn't connect to Spotify.", error)
+            problem("Lost the connection to Spotify.", error, openSpotifyMayHelp = true)
+        else -> problem("Couldn't connect to Spotify.", error, openSpotifyMayHelp = true)
     }
 
-    private fun problem(message: String, error: Throwable) = SpotifyStatus.Problem(message, readable(error))
+    private fun problem(message: String, error: Throwable, openSpotifyMayHelp: Boolean = false) =
+        SpotifyStatus.Problem(message, readable(error), openSpotifyMayHelp)
+
+    /** Why a list from Spotify failed to load, in words fit to show; null when there are none. */
+    fun describeLoadError(error: Throwable): String? = readable(error)
 
     companion object {
         /** How long to wait for Spotify to answer before offering to try again. */
@@ -416,5 +451,8 @@ class SpotifyController {
 
         /** How long the top level waits for the library to answer before showing without it. */
         private const val LIBRARY_PATIENCE_MS = 2_500L
+
+        /** How long the previous song's cover may stand in for a new one that is slow to load. */
+        private const val ARTWORK_PATIENCE_MS = 1_500L
     }
 }

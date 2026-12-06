@@ -4,6 +4,8 @@ import com.example.myapplication.core.Fix
 import com.example.myapplication.core.GeoPoint
 import com.example.myapplication.core.offsetPoint
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** The fuel tile's distance count and its typed numbers, where real roads and keyboards trip them up. */
@@ -97,5 +99,23 @@ class FuelRangeTest {
         assertEquals("250", fuelTyped(chars(0x06F2, 0x06F5, 0x06F0))) // Persian
         assertEquals("250", fuelTyped(chars(0x0968, 0x096B, 0x0966))) // Devanagari
         assertEquals("37.4", fuelTyped(chars(0x0663, 0x0667, 0x066B, 0x0664))) // with the Arabic decimal mark
+    }
+
+    /** The setup shows a range of 212.5 as typed, and a whole 250 as its quick choice, not "250.0". */
+    @Test
+    fun setupFieldsKeepOneDecimal() {
+        assertEquals("212.5", fuelShown(212.5))
+        assertEquals("250", fuelShown(250.0))
+        assertEquals("0.4", fuelShown(0.447))
+        assertEquals("0", fuelShown(0.02))
+    }
+
+    /** Approximate positions come every ten minutes, so one that old still searches; one left from hours ago doesn't. */
+    @Test
+    fun fuelSearchWantsARecentPosition() {
+        assertTrue(fuelSearchFixIsCurrent(ageMs = 60_000L, precise = true))
+        assertFalse(fuelSearchFixIsCurrent(ageMs = 5 * 60_000L, precise = true))
+        assertTrue(fuelSearchFixIsCurrent(ageMs = 11 * 60_000L, precise = false))
+        assertFalse(fuelSearchFixIsCurrent(ageMs = 3 * 3_600_000L, precise = false))
     }
 }

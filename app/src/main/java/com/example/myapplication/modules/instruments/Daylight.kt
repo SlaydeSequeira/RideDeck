@@ -5,7 +5,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,6 +23,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -31,6 +31,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.myapplication.core.RideServices
@@ -179,7 +180,11 @@ internal fun daylightView(now: Long, lat: Double, lon: Double, time: (Long) -> S
     if (sun.elevationDeg > Sun.SUNRISE_DEG) {
         val sunset = next(Sun.SUNRISE_DEG, rising = false)
             ?: return DaylightView("Sun", "Up all day", RideColors.OnSurface, emptyList(), "The sun doesn't set today.")
-        val dark = next(Sun.CIVIL_DEG, rising = false)
+        // Dark only if it comes before the sun is back, as at dusk below. On the first night of the
+        // season that the sun doesn't get 6° under the horizon, the next dark is the night after,
+        // and the afternoon said "Dark 01:08" for a dark that was a day away.
+        val afterSunset = Sun.nextCrossing(sunset, lat, lon, Sun.SUNRISE_DEG, rising = true)
+        val dark = next(Sun.CIVIL_DEG, rising = false)?.takeIf { afterSunset == null || it < afterSunset }
         val left = sunset - now
         return DaylightView(
             caption = "Sunset in",
@@ -309,10 +314,7 @@ private fun DaylightStrip(view: DaylightView, glare: Glare?) {
 @Composable
 private fun DaylightPanel(view: DaylightView, glare: Glare?, curve: SunCurve?, nowMs: Long) {
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 10.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            ModuleLabel(view.caption, Modifier.weight(1f))
-            if (glare != null) ModuleLabel(glare.word, color = RideColors.Warn)
-        }
+        DaylightHeader(view.caption, glare)
         FitText(
             text = view.value,
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -324,6 +326,47 @@ private fun DaylightPanel(view: DaylightView, glare: Glare?, curve: SunCurve?, n
         if (curve != null) {
             Spacer(Modifier.height(8.dp))
             SunCurveView(curve, nowMs, Modifier.fillMaxWidth().weight(1f))
+        }
+    }
+}
+
+/** Room kept between the caption and the low-sun warning when they share a line. */
+private val DAYLIGHT_HEADER_GAP = 8.dp
+
+/**
+ * The caption, and the low-sun warning beside it when both fit whole, or under it when
+ * they don't. In one row the warning took all the room and left the caption nothing, so
+ * on a two-column tile the rider saw a bare "1h 42m" just when the sun was low and the
+ * sunset mattered most.
+ */
+@Composable
+private fun DaylightHeader(caption: String, glare: Glare?) {
+    if (glare == null) {
+        ModuleLabel(caption)
+        return
+    }
+    Layout(
+        content = {
+            ModuleLabel(caption)
+            ModuleLabel(glare.word, color = RideColors.Warn)
+        },
+        modifier = Modifier.fillMaxWidth(),
+    ) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val captionText = measurables[0].measure(loose)
+        val glareText = measurables[1].measure(loose)
+        val width = constraints.maxWidth
+        if (captionText.width + DAYLIGHT_HEADER_GAP.roundToPx() + glareText.width <= width) {
+            val height = max(captionText.height, glareText.height)
+            layout(width, constraints.constrainHeight(height)) {
+                captionText.placeRelative(0, (height - captionText.height) / 2)
+                glareText.placeRelative(width - glareText.width, (height - glareText.height) / 2)
+            }
+        } else {
+            layout(width, constraints.constrainHeight(captionText.height + glareText.height)) {
+                captionText.placeRelative(0, 0)
+                glareText.placeRelative(0, captionText.height)
+            }
         }
     }
 }

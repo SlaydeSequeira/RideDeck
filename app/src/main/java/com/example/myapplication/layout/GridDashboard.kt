@@ -92,6 +92,9 @@ private val SETTINGS_BUTTON_REACH = SETTINGS_BUTTON_MARGIN - TILE_GAP + SETTINGS
 private val MAP_BANNER_MARGIN = 8.dp
 private val MAP_BANNER_ROOMY_FROM = 300.dp
 
+/** The narrowest the banner can be beside the settings button; a narrower tile puts it below the button. */
+private val MAP_BANNER_BESIDE_MIN = 200.dp
+
 /** From this height a speedometer's dial is round enough for its arc to pass clear of the settings button. */
 private val DIAL_CLEARS_BUTTON_FROM = 200.dp
 
@@ -215,10 +218,14 @@ private fun MapTile(services: RideServices, offersNavigation: Boolean, reach: Dp
     val guiding = offersNavigation && destination != null
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val bannerHeight = if (maxHeight >= MAP_BANNER_ROOMY_FROM) 96.dp else 80.dp
+        // The banner sits beside the settings button, unless that would leave it too
+        // narrow to read; then it goes below the button, across the whole tile.
+        val bannerBelow = reach > 0.dp && maxWidth - reach < MAP_BANNER_BESIDE_MIN
+        val bannerTop = if (bannerBelow) reach + MAP_BANNER_MARGIN else MAP_BANNER_MARGIN
         MapPane(
             services = services,
-            // The map's own buttons and messages start below the settings button, and the banner.
-            controlInsets = WindowInsets(top = reach + if (guiding) bannerHeight + MAP_BANNER_MARGIN else 0.dp),
+            // The map's own buttons and messages start below the settings button and the banner.
+            controlInsets = WindowInsets(top = if (guiding) maxOf(reach, bannerTop + bannerHeight) else reach),
             modifier = Modifier.fillMaxSize(),
             statusBarScrim = false,
             searchButton = offersNavigation,
@@ -227,7 +234,11 @@ private fun MapTile(services: RideServices, offersNavigation: Boolean, reach: Dp
             visible = guiding,
             enter = slideInVertically { -it } + fadeIn(),
             exit = slideOutVertically { -it } + fadeOut(),
-            modifier = Modifier.padding(start = MAP_BANNER_MARGIN, top = MAP_BANNER_MARGIN, end = MAP_BANNER_MARGIN + reach),
+            modifier = Modifier.padding(
+                start = MAP_BANNER_MARGIN,
+                top = bannerTop,
+                end = MAP_BANNER_MARGIN + if (bannerBelow) 0.dp else reach,
+            ),
         ) {
             NavigationModule(
                 services,

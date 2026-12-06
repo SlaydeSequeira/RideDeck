@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -31,7 +32,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -73,6 +77,13 @@ private const val ALTITUDE_SMOOTHING_S = 6.0
 
 /** The height has to move this far (metres) one way before it counts as climbing or descending. */
 private const val ALTITUDE_STEP_M = 4.0
+
+/**
+ * Heights the phone rates worse than this (metres, up or down) are still shown, but nothing is
+ * counted from them: a budget phone's GPS height wanders by 5 to 10 m on a flat road, and every
+ * wander past the step added climb and descent that weren't there.
+ */
+private const val ALTITUDE_WORST_VERTICAL_M = 20f
 
 /** Slower than this (m/s) the rider is taken to be standing, and wandering readings are ignored. */
 private const val ALTITUDE_STANDING_MPS = 0.8f
@@ -200,9 +211,12 @@ internal class AltitudeTracker(services: RideServices) {
 
         // No speed from the phone means there is no telling, and moving is the safer guess.
         val standing = (fix.speedMps ?: Float.MAX_VALUE) < ALTITUDE_STANDING_MPS
-        if (standing || now < settleUntilMs) {
-            // Parked, the height GPS reports still drifts by several metres, and after a jump
-            // the smoothed height is still catching up. None of that is climbing.
+        // Unknown before Android 8 and on some phones; then only the fixed step guards against wander.
+        val vertical = fix.verticalAccuracyM?.takeIf { it.isFinite() } ?: 0f
+        if (standing || now < settleUntilMs || vertical > ALTITUDE_WORST_VERTICAL_M) {
+            // Parked, the height GPS reports still drifts by several metres, after a jump the
+            // smoothed height is still catching up, and a height the phone itself doubts may be
+            // off by tens of metres. None of that is climbing.
             anchorM = height
             trendFromM = height
             trendFromMs = now
@@ -210,11 +224,14 @@ internal class AltitudeTracker(services: RideServices) {
             return
         }
 
+        // A phone that rates its height less sure needs a bigger move before it counts, so how much
+        // climbing a flat ride records depends less on the phone's GPS chip.
+        val step = maxOf(ALTITUDE_STEP_M, 0.5 * vertical)
         val change = height - anchorM
-        if (change >= ALTITUDE_STEP_M) {
+        if (change >= step) {
             climbM += change
             anchorM = height
-        } else if (change <= -ALTITUDE_STEP_M) {
+        } else if (change <= -step) {
             descentM -= change
             anchorM = height
         }
@@ -326,38 +343,141 @@ private class AltitudeView(
 private fun altitudeStatusColor(signal: RideSignal): Color =
     if (signal.needsRider) RideColors.Accent else RideColors.Warn
 
+/** The smallest the height is drawn at; any smaller and it can't be read at a glance. */
+private val ALTITUDE_NUMBER_MIN = 10.sp
+
+/** Space (dp) between the height and the unit beside it. */
+private const val ALTITUDE_BESIDE_GAP_DP = 6f
+
+/** What sits beside the height: the unit with its arrow (and any warning), the unit alone, or nothing. */
+internal enum class AltitudeBeside { ALL, UNIT, NOTHING }
+
+/**
+ * What fits beside the height in [room] without squeezing the height narrower than [number], its
+ * width at the smallest size it is drawn at. [all] is the width of everything that normally sits
+ * beside it, [unit] that of the unit alone. All widths are in dp.
+ *
+ * The unit, arrow and warning are laid out first and the height gets what is left. In a narrow
+ * tile (two columns, or under the settings button) that was a few dp: the height stopped shrinking
+ * at its smallest size and its digits were cut off, so "312" read as "3". The height matters
+ * more than what sits beside it; the warning still shows in the dimmed height and is read out.
+ */
+internal fun altitudeBeside(room: Float, number: Float, all: Float, unit: Float): AltitudeBeside {
+    val left = room - number - ALTITUDE_BESIDE_GAP_DP
+    return when {
+        all <= left -> AltitudeBeside.ALL
+        unit <= left -> AltitudeBeside.UNIT
+        else -> AltitudeBeside.NOTHING
+    }
+}
+
+/** The height as FitText draws it, before its size is chosen. */
+private val ALTITUDE_NUMBER_STYLE = TextStyle(
+    fontWeight = FontWeight.Bold,
+    fontFamily = RideFonts.Display,
+    fontFeatureSettings = "tnum",
+)
+
+/** The same as ModuleLabel's, so a caption can be measured before it is placed. */
+private val ALTITUDE_CAPTION_STYLE = TextStyle(
+    fontSize = 11.sp,
+    fontWeight = FontWeight.Medium,
+    fontFamily = RideFonts.Display,
+    letterSpacing = 1.2.sp,
+)
+
+private fun altitudeUnitStyle(size: Int) =
+    TextStyle(fontSize = size.sp, fontFamily = RideFonts.Display, fontWeight = FontWeight.Medium)
+
+/** The warning beside a one-line tile's height: small above a height, larger in place of the unit. */
+private fun altitudeStripStatusStyle(known: Boolean) =
+    TextStyle(fontSize = if (known) 11.sp else 13.sp, fontWeight = if (known) null else FontWeight.Medium)
+
+/** Measures text as this tile draws it, in dp, so a layout can tell what fits before placing anything. */
+private class AltitudeTextWidths(
+    private val measurer: TextMeasurer,
+    private val density: Density,
+    /** The style Text starts from here; FitText starts from nothing. */
+    private val textStyle: TextStyle,
+) {
+    private fun measure(text: String, style: TextStyle): Dp =
+        with(density) { measurer.measure(text, style, maxLines = 1, softWrap = false).size.width.toDp() }
+
+    /** The height at its smallest size, with a dp to spare for rounding. */
+    fun number(text: String): Dp = measure(text, ALTITUDE_NUMBER_STYLE.copy(fontSize = ALTITUDE_NUMBER_MIN)) + 1.dp
+
+    /** [AltitudeUnit] at [size], with or without its arrow. */
+    fun unit(view: AltitudeView, size: Int, arrow: Boolean): Dp {
+        val text = measure(view.height.unit, textStyle.merge(altitudeUnitStyle(size)))
+        return if (arrow) text + 5.dp + (size * 0.7f).dp else text
+    }
+
+    /** Text drawn by Text in [style]. */
+    fun plain(text: String, style: TextStyle): Dp = measure(text, textStyle.merge(style))
+
+    /** A ModuleLabel caption. */
+    fun caption(label: String): Dp = plain(label.uppercase(), ALTITUDE_CAPTION_STYLE)
+}
+
+@Composable
+private fun rememberAltitudeTextWidths(): AltitudeTextWidths {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val style = LocalTextStyle.current
+    return remember(measurer, density, style) { AltitudeTextWidths(measurer, density, style) }
+}
+
 /** One line: the height with its unit, and the climb so far when the tile is wide enough. */
 @Composable
 private fun AltitudeStrip(view: AltitudeView, wide: Boolean) {
+    val widths = rememberAltitudeTextWidths()
     Row(
         Modifier.fillMaxSize().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(Modifier.weight(1f, fill = false).fillMaxHeight()) {
-            FitText(
-                text = view.height.value,
-                modifier = Modifier.weight(1f, fill = false).fillMaxHeight().alignByBaseline(),
-                color = view.ink,
-                weight = FontWeight.Bold,
-                alignment = Alignment.CenterStart,
-            )
-            Spacer(Modifier.width(6.dp))
-            // The unit shares the number's baseline; a warning, when there is one, sits above it.
+        // Measured after the climb figures, so maxWidth is what is left for the height and its unit.
+        BoxWithConstraints(Modifier.weight(1f, fill = false).fillMaxHeight()) {
+            val status = view.signal.word
             // With no height yet a unit would label nothing, so the warning takes its place.
-            Column(Modifier.alignBy(LastBaseline)) {
-                val status = view.signal.word
-                if (status != null) {
-                    Text(
-                        text = status,
-                        color = altitudeStatusColor(view.signal),
-                        fontSize = if (view.known) 11.sp else 13.sp,
-                        fontWeight = if (view.known) null else FontWeight.Medium,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
+            val unitShown = view.known || status == null
+            val all = maxOf(
+                status?.let { widths.plain(it, altitudeStripStatusStyle(view.known)) } ?: 0.dp,
+                if (unitShown) widths.unit(view, 13, arrow = true) else 0.dp,
+            )
+            val beside = altitudeBeside(
+                room = maxWidth.value,
+                number = widths.number(view.height.value).value,
+                all = all.value,
+                unit = widths.unit(view, 13, arrow = false).value,
+            )
+            Row(Modifier.fillMaxHeight()) {
+                FitText(
+                    text = view.height.value,
+                    modifier = Modifier.weight(1f, fill = false).fillMaxHeight().alignByBaseline(),
+                    color = view.ink,
+                    weight = FontWeight.Bold,
+                    minSize = ALTITUDE_NUMBER_MIN,
+                    alignment = Alignment.CenterStart,
+                )
+                if (beside != AltitudeBeside.NOTHING) {
+                    Spacer(Modifier.width(ALTITUDE_BESIDE_GAP_DP.dp))
+                    // The unit shares the number's baseline; a warning, when there is one, sits above it.
+                    Column(Modifier.alignBy(LastBaseline)) {
+                        if (beside == AltitudeBeside.ALL && status != null) {
+                            Text(
+                                text = status,
+                                color = altitudeStatusColor(view.signal),
+                                style = LocalTextStyle.current.merge(altitudeStripStatusStyle(view.known)),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        if (beside == AltitudeBeside.UNIT || unitShown) {
+                            AltitudeUnit(view, size = 13, arrow = beside == AltitudeBeside.ALL)
+                        }
+                    }
                 }
-                if (view.known || status == null) AltitudeUnit(view, size = 13)
             }
         }
         if (wide) {
@@ -371,12 +491,26 @@ private fun AltitudeStrip(view: AltitudeView, wide: Boolean) {
 @Composable
 private fun AltitudeStacked(view: AltitudeView, width: Dp, height: Dp, pad: Dp) {
     val pair = width >= 150.dp
+    val widths = rememberAltitudeTextWidths()
+    val room = width - pad * 2
+    val status = if (width >= ALTITUDE_SENTENCE_FROM) view.signal.sentence else view.signal.word
+    // A two-column tile has room for "ALTITUDE" or the status, not both, and the status cut down to
+    // "SE…" or "AL…" told the rider nothing, not even that a tap puts it right. The height and its
+    // unit already say what the tile is, so the status wins.
+    val captioned = status == null ||
+        widths.caption("Altitude") + 10.dp + widths.caption(status) <= room
+    val unitSize = if (height >= 150.dp) 20 else 15
+    val beside = altitudeBeside(
+        room = room.value,
+        number = widths.number(view.height.value).value,
+        all = widths.unit(view, unitSize, arrow = true).value,
+        unit = widths.unit(view, unitSize, arrow = false).value,
+    )
     Column(Modifier.fillMaxSize().padding(pad)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            ModuleLabel("Altitude")
-            val status = if (width >= ALTITUDE_SENTENCE_FROM) view.signal.sentence else view.signal.word
+            if (captioned) ModuleLabel("Altitude")
             if (status != null) {
-                Spacer(Modifier.width(10.dp))
+                if (captioned) Spacer(Modifier.width(10.dp))
                 ModuleLabel(status, color = altitudeStatusColor(view.signal))
             }
         }
@@ -386,10 +520,18 @@ private fun AltitudeStacked(view: AltitudeView, width: Dp, height: Dp, pad: Dp) 
                 modifier = Modifier.weight(1f, fill = false).fillMaxHeight().alignByBaseline(),
                 color = view.ink,
                 weight = FontWeight.Bold,
+                minSize = ALTITUDE_NUMBER_MIN,
                 alignment = Alignment.CenterStart,
             )
-            Spacer(Modifier.width(6.dp))
-            AltitudeUnit(view, size = if (height >= 150.dp) 20 else 15, modifier = Modifier.alignByBaseline())
+            if (beside != AltitudeBeside.NOTHING) {
+                Spacer(Modifier.width(ALTITUDE_BESIDE_GAP_DP.dp))
+                AltitudeUnit(
+                    view,
+                    size = unitSize,
+                    arrow = beside == AltitudeBeside.ALL,
+                    modifier = Modifier.alignByBaseline(),
+                )
+            }
         }
         Spacer(Modifier.height(4.dp))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
@@ -406,22 +548,26 @@ private fun AltitudeStacked(view: AltitudeView, width: Dp, height: Dp, pad: Dp) 
     }
 }
 
-/** "m" or "ft", followed by an arrow while the road is going up or down. */
+/**
+ * "m" or "ft", followed by an arrow while the road is going up or down. Without [arrow] (a tile
+ * too narrow for it) the way the road is going is still read out.
+ */
 @Composable
-private fun AltitudeUnit(view: AltitudeView, size: Int, modifier: Modifier = Modifier) {
+private fun AltitudeUnit(view: AltitudeView, size: Int, modifier: Modifier = Modifier, arrow: Boolean = true) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        // AltitudeTextWidths.unit measures this same style and the arrow's size and spacing.
         Text(
             text = view.height.unit,
             modifier = Modifier.alignByBaseline(),
             color = RideColors.Muted,
-            fontSize = size.sp,
-            fontFamily = RideFonts.Display,
-            fontWeight = FontWeight.Medium,
+            style = LocalTextStyle.current.merge(altitudeUnitStyle(size)),
             maxLines = 1,
             softWrap = false,
         )
-        Spacer(Modifier.width(5.dp))
-        AltitudeTrendArrow(view.trend, Modifier.size((size * 0.7f).dp))
+        if (arrow) {
+            Spacer(Modifier.width(5.dp))
+            AltitudeTrendArrow(view.trend, Modifier.size((size * 0.7f).dp))
+        }
     }
 }
 

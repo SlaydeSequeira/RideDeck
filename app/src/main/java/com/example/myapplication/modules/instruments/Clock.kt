@@ -49,6 +49,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -244,10 +245,19 @@ private fun clockBatteryFrom(intent: Intent?): ClockBattery? {
     val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
     return ClockBattery(
         percent = (level * 100f / scale).roundToInt().coerceIn(0, 100),
-        // "Full" while plugged in counts too: the charger is doing its job.
-        charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL,
+        charging = clockCharging(status, plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)),
     )
 }
+
+/**
+ * Whether the battery drawing shows the charger at work. "Full" counts only while plugged in: some
+ * phones go on saying "full" for a while after the cable comes out, and a bolt then had the rider
+ * trust a bike socket that gives nothing. Being plugged in alone isn't enough either, as a weak
+ * socket can leave the phone running down with the cable in.
+ */
+internal fun clockCharging(status: Int, plugged: Int): Boolean =
+    status == BatteryManager.BATTERY_STATUS_CHARGING ||
+        (status == BatteryManager.BATTERY_STATUS_FULL && plugged != 0)
 
 private fun clockBatteryColor(battery: ClockBattery): Color = when {
     battery.charging -> RideColors.Good
@@ -295,7 +305,7 @@ private fun ClockStrip(face: ClockFace, battery: ClockBattery?, wide: Boolean, e
                 if (wide) {
                     if (twoLines) ModuleLabel(face.date)
                 } else if (face.marker != null) {
-                    ModuleLabel(face.marker)
+                    ClockMarker(face.marker, caption = true)
                 }
                 if (battery != null && (wide || face.marker == null || twoLines)) {
                     if (wide) {
@@ -334,16 +344,22 @@ private fun ClockStacked(face: ClockFace, battery: ClockBattery?, wide: Boolean,
     }
 }
 
-/** "AM" or "PM", small, sitting on the same line as the time. A longer word is set smaller, to fit [CLOCK_MARKER_MOST]. */
+/**
+ * "AM" or "PM", small, sitting on the same line as the time; or, as a [caption], above the battery
+ * on a narrow one-row clock, drawn like the captions there. A longer word is set smaller, to fit
+ * [CLOCK_MARKER_MOST]: as a plain caption it took the narrow clock's row from the time.
+ */
 @Composable
-private fun ClockMarker(marker: String, modifier: Modifier = Modifier) {
+private fun ClockMarker(marker: String, modifier: Modifier = Modifier, caption: Boolean = false) {
     Text(
-        text = marker,
+        text = if (caption) marker.uppercase(LocalConfiguration.current.locales[0]) else marker,
         modifier = modifier.widthIn(max = CLOCK_MARKER_MOST),
         color = RideColors.Muted,
-        autoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = 14.sp, stepSize = 1.sp),
+        // A caption never grows past the captions' size: the room left for the battery under it is worked out for that.
+        autoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = if (caption) 11.sp else 14.sp, stepSize = 1.sp),
         fontFamily = RideFonts.Display,
         fontWeight = FontWeight.Medium,
+        letterSpacing = if (caption) 1.2.sp else TextUnit.Unspecified,
         maxLines = 1,
         softWrap = false,
     )

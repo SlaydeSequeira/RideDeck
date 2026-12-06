@@ -1,5 +1,6 @@
 package com.example.myapplication.modules.instruments
 
+import com.example.myapplication.ui.RideColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -63,6 +64,21 @@ class WindSplitTest {
         val view = windView(0.5, null, fromDeg = 90.0, headingDeg = 0.0)
         assertEquals(90.0, view.relativeDeg!!, close)
         assertNull(view.sideMps)
+    }
+
+    /**
+     * A forecast gust below the mean is no gust: the warning is judged on the steady side wind,
+     * which here is already enough to push a bike across a lane.
+     */
+    @Test
+    fun gustBelowTheMeanIsDropped() {
+        val view = windView(14.5, 13.0, fromDeg = 90.0, headingDeg = 0.0)
+        assertNull(view.gustMps)
+        assertNull(view.sideGustMps)
+        assertEquals(14.5, view.sideMps!!, close)
+        assertEquals(RideColors.Danger, view.sideColor)
+
+        assertNull(windView(10.0, 8.0, fromDeg = 45.0, headingDeg = null).gustMps)
     }
 
     @Test

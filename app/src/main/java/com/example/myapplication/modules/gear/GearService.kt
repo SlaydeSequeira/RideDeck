@@ -197,6 +197,16 @@ private const val SAMPLE_FROM_MPS = 2.0
 private const val STOPPED_RESET_MS = 60_000L
 
 /**
+ * A slope not worked out again over this much road is not the road under the bike any more:
+ * the hill ended in a town where GPS height is too rough to use. Kept, it would show the hill
+ * and advise engine braking on the flat.
+ */
+private const val SLOPE_STALE_AFTER_M = 2 * GPS_SPAN_M
+
+/** Without positions for this long (the app in the background, a long tunnel) the last slope is forgotten. */
+private const val SLOPE_STALE_GAP_MS = 60_000L
+
+/**
  * The slope of the road, from how fast the height changes with distance. The
  * barometer is much the better judge, when the phone has one; GPS height is
  * the fallback and only trusted for proper hills.
@@ -216,6 +226,8 @@ internal class SlopeTracker {
     private val baroWindow = SlopeWindow(BARO_SPAN_M)
     private val gpsWindow = SlopeWindow(GPS_SPAN_M)
     private var distanceM = 0.0
+    /** Where along the road the newest reading behind [slope] was taken. */
+    private var slopeAtM = 0.0
     private var lastFixMs = 0L
     private var lastSpeed = 0.0
     private var lastGpsHeight: Double? = null
@@ -251,6 +263,12 @@ internal class SlopeTracker {
             baroWindow.clear()
             gpsWindow.clear()
             lastGpsHeight = null
+            // A short gap keeps the slope until the road says otherwise; after a long one the bike
+            // may be anywhere, and an old hill would show as the road now.
+            if (lastFixMs != 0L && now - lastFixMs > SLOPE_STALE_GAP_MS) {
+                slope = null
+                source = null
+            }
             accel = 0.0
             lastFixMs = now
             lastSpeed = v
@@ -289,16 +307,24 @@ internal class SlopeTracker {
             if (now >= gpsSettleUntilMs) gpsWindow.add(distanceM, height)
         }
 
-        val fromBaro = if (useBarometer) baroWindow.slope() else null
-        val fromGps = gpsWindow.slope()
+        val fromBaro = if (useBarometer) baroWindow.slope(distanceM) else null
+        val fromGps = gpsWindow.slope(distanceM)
         when {
             fromBaro != null -> {
                 slope = fromBaro.coerceIn(-MAX_SLOPE, MAX_SLOPE)
                 source = SlopeSource.BAROMETER
+                slopeAtM = baroWindow.newestM
             }
             fromGps != null -> {
                 slope = if (abs(fromGps) < GPS_TRUST_FROM) 0.0 else fromGps.coerceIn(-MAX_SLOPE, MAX_SLOPE)
                 source = SlopeSource.GPS
+                slopeAtM = gpsWindow.newestM
+            }
+            // Too long without a new one (GPS height too rough to use, or missing): unknown, which
+            // the advice takes as level, rather than the hill left behind.
+            slope != null && distanceM - slopeAtM > SLOPE_STALE_AFTER_M -> {
+                slope = null
+                source = null
             }
             // Not enough road yet since a gap or a start: the last answer holds until there is.
         }
@@ -324,9 +350,17 @@ private class SlopeWindow(private val spanM: Double) {
         }
     }
 
-    /** The best straight line through the heights, as rise over run; null until it covers enough road. */
-    fun slope(): Double? {
+    /** How far along the road the newest height was taken. Only while there is one. */
+    val newestM: Double get() = distances.last()
+
+    /**
+     * The best straight line through the heights, as rise over run; null until it covers enough
+     * road, and null once the newest height is [SLOPE_STALE_AFTER_M] behind [nowM]: heights that
+     * stopped coming (fixes too rough, the bike accelerating hard) describe road long gone.
+     */
+    fun slope(nowM: Double): Double? {
         if (distances.size < 3) return null
+        if (nowM - distances.last() > SLOPE_STALE_AFTER_M) return null
         if (distances.last() - distances.first() < spanM * 0.75) return null
         val meanD = distances.average()
         val meanH = heights.average()

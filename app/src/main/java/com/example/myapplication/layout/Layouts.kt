@@ -82,11 +82,76 @@ enum class LayoutTemplate(val title: String, val blurb: String) {
     COCKPIT("Cockpit", "Every instrument at once, no map"),
     TOURING("Touring", "Map and directions, fuel range, daylight left, wind and music"),
     COMMUTE("Commute", "Map, speed, gear advice, quick controls and music"),
+    HIGHWAY("Highway", "Big speed and directions, fuel range, side wind, weather and music"),
+    ADVENTURE("Adventure", "Map, compass, altitude, daylight left and weather for trails and passes"),
+    ROAD_VIEW("Road view", "Live view of the road from the back camera, speed, directions and music"),
     BLANK("Blank", "Start empty and add what you want"),
     ;
 
     fun placements(landscape: Boolean): List<Placement> = when (this) {
         BLANK -> emptyList()
+        // No map: the speedometer is the hero and the directions sit above it.
+        HIGHWAY -> if (landscape) {
+            listOf(
+                Placement(ModuleKind.SPEEDOMETER, 0, 0, 6, 4),
+                Placement(ModuleKind.NAVIGATION, 6, 0, 6, 2),
+                Placement(ModuleKind.WEATHER, 6, 2, 3, 2),
+                Placement(ModuleKind.SESSION, 9, 2, 3, 2),
+                Placement(ModuleKind.FUEL, 0, 4, 3, 2),
+                Placement(ModuleKind.WIND, 3, 4, 3, 2),
+                Placement(ModuleKind.PLAYER, 6, 4, 6, 2),
+            )
+        } else {
+            listOf(
+                Placement(ModuleKind.NAVIGATION, 0, 0, 6, 2),
+                Placement(ModuleKind.SPEEDOMETER, 0, 2, 6, 4),
+                Placement(ModuleKind.FUEL, 0, 6, 3, 2),
+                Placement(ModuleKind.WIND, 3, 6, 3, 2),
+                Placement(ModuleKind.WEATHER, 0, 8, 3, 2),
+                Placement(ModuleKind.SESSION, 3, 8, 3, 2),
+                Placement(ModuleKind.PLAYER, 0, 10, 6, 2),
+            )
+        }
+        // The map searches and guides by itself here; two round dials sit side by side under it.
+        ADVENTURE -> if (landscape) {
+            listOf(
+                Placement(ModuleKind.MAP, 0, 0, 6, 6),
+                Placement(ModuleKind.SPEEDOMETER, 6, 0, 3, 2),
+                Placement(ModuleKind.COMPASS, 9, 0, 3, 2),
+                Placement(ModuleKind.ALTITUDE, 6, 2, 3, 2),
+                Placement(ModuleKind.DAYLIGHT, 9, 2, 3, 2),
+                Placement(ModuleKind.WEATHER, 6, 4, 3, 2),
+                Placement(ModuleKind.SESSION, 9, 4, 3, 2),
+            )
+        } else {
+            listOf(
+                Placement(ModuleKind.MAP, 0, 0, 6, 5),
+                Placement(ModuleKind.SPEEDOMETER, 0, 5, 3, 3),
+                Placement(ModuleKind.COMPASS, 3, 5, 3, 3),
+                Placement(ModuleKind.ALTITUDE, 0, 8, 3, 2),
+                Placement(ModuleKind.DAYLIGHT, 3, 8, 3, 2),
+                Placement(ModuleKind.WEATHER, 0, 10, 3, 2),
+                Placement(ModuleKind.SESSION, 3, 10, 3, 2),
+            )
+        }
+        // The rider dash with the back camera, facing the road from the bars, where the map was.
+        ROAD_VIEW -> if (landscape) {
+            listOf(
+                Placement(ModuleKind.CAMERA_BACK, 0, 0, 6, 6),
+                Placement(ModuleKind.NAVIGATION, 6, 0, 6, 2),
+                Placement(ModuleKind.SPEEDOMETER, 6, 2, 3, 2),
+                Placement(ModuleKind.SESSION, 9, 2, 3, 2),
+                Placement(ModuleKind.PLAYER, 6, 4, 6, 2),
+            )
+        } else {
+            listOf(
+                Placement(ModuleKind.NAVIGATION, 0, 0, 6, 2),
+                Placement(ModuleKind.CAMERA_BACK, 0, 2, 6, 5),
+                Placement(ModuleKind.SPEEDOMETER, 0, 7, 3, 3),
+                Placement(ModuleKind.SESSION, 3, 7, 3, 3),
+                Placement(ModuleKind.PLAYER, 0, 10, 6, 2),
+            )
+        }
         TOURING -> if (landscape) {
             listOf(
                 Placement(ModuleKind.MAP, 0, 0, 6, 6),

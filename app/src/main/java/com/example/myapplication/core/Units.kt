@@ -1,5 +1,7 @@
 package com.example.myapplication.core
 
+import android.content.Context
+import android.telephony.TelephonyManager
 import androidx.core.text.util.LocalePreferences
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -81,13 +83,66 @@ fun temperatureIn(celsius: Double, fahrenheit: Boolean): Quantity =
     else Quantity((celsius * 9 / 5 + 32).roundToInt().toString(), "°F")
 
 /**
- * True where people read temperatures in Fahrenheit: the phone's own setting
- * where it has one (Android 14 and later), otherwise its region. This is not
- * tied to the speed units: a rider in Britain reads mph, but °C.
+ * True when the rider reads temperatures in Fahrenheit. This is not tied to the speed units:
+ * a rider in Britain reads mph, but °C.
+ *
+ * The temperature unit picked in the phone's settings comes first (Android 14 and later have
+ * one). Without it the language's region would mislead, as phones all over the world are left
+ * on English (United States), so the SIM's country comes next, then the mobile network's. The SIM
+ * goes first because the habit comes from home: an American riding in Canada still thinks in °F.
  */
-fun prefersFahrenheit(): Boolean = runCatching {
-    LocalePreferences.getTemperatureUnit() == LocalePreferences.TemperatureUnit.FAHRENHEIT
-}.getOrDefault(false)
+fun prefersFahrenheit(context: Context): Boolean {
+    val chosen = runCatching { Locale.getDefault(Locale.Category.FORMAT).getUnicodeLocaleType("mu") }.getOrNull()
+    val phone = phoneCountries(context)
+    return prefersFahrenheit(chosen, phone.sim, phone.network, Locale.getDefault().country)
+}
+
+/** Fahrenheit for an explicit unit setting of "fahrenhe", or else for the first of these countries that is known. */
+internal fun prefersFahrenheit(
+    chosenUnit: String?,
+    simCountry: String?,
+    networkCountry: String?,
+    languageCountry: String?,
+): Boolean {
+    when (chosenUnit) {
+        LocalePreferences.TemperatureUnit.FAHRENHEIT -> return true
+        LocalePreferences.TemperatureUnit.CELSIUS, LocalePreferences.TemperatureUnit.KELVIN -> return false
+    }
+    val country = listOf(simCountry, networkCountry, languageCountry).firstOrNull { !it.isNullOrBlank() }
+        ?: return false
+    return country.trim().uppercase(Locale.ROOT) in FAHRENHEIT_COUNTRIES
+}
+
+/** Where weather forecasts are given in Fahrenheit: the United States, its territories and a few neighbours. */
+private val FAHRENHEIT_COUNTRIES = setOf(
+    "US", "PR", "GU", "VI", "AS", "MP",
+    "BS", "BZ", "KY", "PW", "LR", "FM", "MH",
+)
+
+/** The countries of the mobile network the phone is on and of its SIM, as Android gives them, or null. */
+class PhoneCountries(val network: String?, val sim: String?)
+
+/** Where the phone's mobile network and SIM say it is. Neither needs a permission. */
+fun phoneCountries(context: Context): PhoneCountries {
+    val phone = runCatching { context.getSystemService(TelephonyManager::class.java) }.getOrNull()
+    // A phone with no mobile network (a tablet, say) throws here on newer Android rather than answer.
+    val network = runCatching { phone?.networkCountryIso }.getOrNull()
+    val sim = runCatching { phone?.simCountryIso }.getOrNull()
+    return PhoneCountries(network, sim)
+}
+
+/**
+ * A number as typed. Some keyboards type the phone language's own digits (Persian, Arabic);
+ * toDouble only reads 0 to 9, and would call a valid number wrong. A comma or the Arabic
+ * decimal sign counts as the decimal point.
+ */
+internal fun parseDecimal(text: String): Double? =
+    text.trim()
+        .map { c -> if (Character.isDigit(c)) '0' + Character.digit(c, 10) else c }
+        .joinToString("")
+        .replace(',', '.')
+        .replace('٫', '.')
+        .toDoubleOrNull()
 
 /** Elapsed time as "0:42", "12:05" or "1:02:03". */
 fun formatDuration(ms: Long): String {

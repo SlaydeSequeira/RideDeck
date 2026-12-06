@@ -100,7 +100,8 @@ class ScreenLight {
     val fraction: Float?
         get() = when (mode) {
             Mode.AUTO -> null
-            Mode.LEVEL -> step / LEVELS.lastIndex.toFloat()
+            // Sun is the step above the top level, so the bar still moves between the two.
+            Mode.LEVEL -> step / LEVELS.size.toFloat()
             Mode.SUN -> 1f
         }
 
@@ -126,8 +127,12 @@ class ScreenLight {
         }
 
     companion object {
-        /** From night to full, each step about the same change to the eye. */
-        private val LEVELS = floatArrayOf(0.01f, 0.02f, 0.04f, 0.08f, 0.15f, 0.27f, 0.45f, 0.7f, 1f)
+        /**
+         * From night to bright, each step about the same change to the eye. Full brightness
+         * is left to [Mode.SUN] alone: were it a level too, Brighter from the top level and
+         * Dimmer from Sun would change the label but not the screen.
+         */
+        private val LEVELS = floatArrayOf(0.01f, 0.02f, 0.04f, 0.08f, 0.15f, 0.27f, 0.45f, 0.7f)
         private const val FROM_AUTO_BRIGHTER = 7
         private const val FROM_AUTO_DIMMER = 2
         private const val NIGHT_VEIL = 0.45f

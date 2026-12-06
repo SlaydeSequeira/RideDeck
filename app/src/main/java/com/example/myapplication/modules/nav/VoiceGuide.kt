@@ -43,6 +43,12 @@ internal class VoiceGuide(context: Context) : AutoCloseable {
     private var ready = false
     private var closed = false
 
+    /** The speech engine's app to use; null for the phone's default. Set when the default has no English voice. */
+    private var enginePackage: String? = null
+
+    /** Speech engines found to have no English voice, so not to be tried again. */
+    private val withoutEnglish = HashSet<String>()
+
     /** The newest sentence asked for while the speech engine was still starting. */
     private var waiting: String? = null
     private var sequence = 0
@@ -66,7 +72,9 @@ internal class VoiceGuide(context: Context) : AutoCloseable {
         engine = try {
             // The engine may report back from inside its own constructor, before
             // `engine` is assigned; posting the answer avoids that trap.
-            TextToSpeech(appContext) { status -> main.post { onEngineStarted(status) } }
+            val listener = TextToSpeech.OnInitListener { status -> main.post { onEngineStarted(status) } }
+            val chosen = enginePackage
+            if (chosen == null) TextToSpeech(appContext, listener) else TextToSpeech(appContext, listener, chosen)
         } catch (_: Exception) {
             _available.value = false
             null
@@ -113,12 +121,16 @@ internal class VoiceGuide(context: Context) : AutoCloseable {
             tts.setAudioAttributes(attributes)
             // The instructions are written in English, so look for an English voice first: the
             // rider's own when it is English (an Indian or British voice picked for the phone says
-            // local street names the way riders there do), then the common ones. If there is none
-            // the engine keeps whatever voice it defaults to.
+            // local street names the way riders there do), then the common ones.
             val own = listOfNotNull(runCatching { tts.defaultVoice?.locale }.getOrNull(), Locale.getDefault())
                 .filter { it.language == "en" || it.language == "eng" }
-            for (locale in own + ENGLISH_VOICES) {
-                if (tts.setLanguage(locale) >= TextToSpeech.LANG_AVAILABLE) break
+            val english = (own + ENGLISH_VOICES).any { tts.setLanguage(it) >= TextToSpeech.LANG_AVAILABLE }
+            if (!english) {
+                // Some phones' own engine has only the phone's language, and would read "turn left
+                // onto MG Road" in a Korean or Chinese voice. Another engine on the phone (usually
+                // Google's) may have English; with none, better no voice than gibberish.
+                tryAnotherEngine(tts)
+                return
             }
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) = Unit
@@ -138,6 +150,25 @@ internal class VoiceGuide(context: Context) : AutoCloseable {
             waiting = null
             if (!muted) speak(text, urgent = true)
         }
+    }
+
+    /** Swaps [tts], which has no English voice, for another speech engine on the phone, or gives up. */
+    private fun tryAnotherEngine(tts: TextToSpeech) {
+        (enginePackage ?: runCatching { tts.defaultEngine }.getOrNull())?.let { withoutEnglish += it }
+        val next = runCatching { tts.engines.mapNotNull { it.name } }.getOrDefault(emptyList())
+            .filter { it !in withoutEnglish }
+            .sortedByDescending { it == GOOGLE_TTS }
+            .firstOrNull()
+        if (next == null) {
+            giveUp()
+            return
+        }
+        runCatching { tts.shutdown() }
+        engine = null
+        ready = false
+        enginePackage = next
+        // Any sentence waiting for the engine stays waiting for this one.
+        prepare()
     }
 
     private fun giveUp() {
@@ -222,6 +253,8 @@ internal class VoiceGuide(context: Context) : AutoCloseable {
     }
 
     private companion object {
+        const val GOOGLE_TTS = "com.google.android.tts"
+
         val ENGLISH_VOICES = listOf(
             Locale.US,
             Locale.UK,

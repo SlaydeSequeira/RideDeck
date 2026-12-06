@@ -26,11 +26,29 @@ private val LINK = Regex("""(?:https?://|geo:)\S+""", RegexOption.IGNORE_CASE)
 /** Google's own short links for places. */
 private val SHORT_LINK = Regex("""^https?://(maps\.app\.goo\.gl/|goo\.gl/maps/)""", RegexOption.IGNORE_CASE)
 
-/** "19.0760,72.8777", also with a space after the comma, as Google Maps writes positions in its links. */
+/**
+ * "19.0760,72.8777", also with a space after the comma, as Google Maps writes positions in its links.
+ * Only for the body of a `geo:` link, which may go on with an altitude ("geo:lat,lon,alt").
+ */
 private val NUMBERS = Regex("""^\s*(?:loc:)?\s*(-?\d{1,2}(?:\.\d+)?)\s*[, ]\s*(-?\d{1,3}(?:\.\d+)?)""")
+
+/**
+ * The same, as the whole of a text, or followed by a name in brackets: "12.97,77.59 (Cafe)".
+ * A text that goes on after the numbers is an address starting with a house number,
+ * "12, 3rd Cross Road" or "45 100 Feet Road", and must be searched, not read as a position.
+ */
+private val POSITION_TEXT = Regex("""^\s*(?:loc:)?\s*(-?\d{1,2}(?:\.\d+)?)\s*[, ]\s*(-?\d{1,3}(?:\.\d+)?)(?=\s*(?:\(|$))""")
 
 /** The place itself in a Google Maps link: "!3d<lat>!4d<lon>". */
 private val PLACE_MARK = Regex("""!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)""")
+
+/** A stop of a Google Maps directions link, in the order of the route: "!1d<lon>!2d<lat>", longitude first. */
+private val ROUTE_STOP = Regex("""!1d(-?\d+(?:\.\d+)?)!2d(-?\d+(?:\.\d+)?)""")
+
+/** What was searched for in a Google Maps search link: "/maps/search/<words or position>/". */
+private val SEARCHED = Regex("""/maps/search/([^/@?#]*)""", RegexOption.IGNORE_CASE)
+
+private const val DIRECTIONS_PATH = "/maps/dir/"
 
 /** The middle of the map in a Google Maps link: "@<lat>,<lon>,17z". Only where the link has nothing better. */
 private val MAP_CENTRE = Regex("""@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)""")
@@ -55,15 +73,57 @@ internal fun readSharedPlace(text: String): SharedPlace {
 /** The spot a single link points at, or null when it doesn't say. */
 internal fun readLink(link: String): SharedPlace.At? {
     if (link.startsWith("geo:", ignoreCase = true)) return readGeo(link)
-    PLACE_MARK.find(link)?.let { m -> point(m.groupValues[1], m.groupValues[2])?.let { return SharedPlace.At(it, nameInLink(link)) } }
+    val stops = directionStops(link)
+    // Directions name several places; a lone place mark in one is no sign of where the route ends.
+    if (stops == null) {
+        PLACE_MARK.find(link)?.let { m -> point(m.groupValues[1], m.groupValues[2])?.let { return SharedPlace.At(it, nameInLink(link)) } }
+    }
     val parameters = parametersOf(link)
     for (key in POSITION_PARAMETERS) {
         val value = parameters[key] ?: continue
-        NUMBERS.find(value)?.let { m -> point(m.groupValues[1], m.groupValues[2])?.let { return SharedPlace.At(it, null) } }
+        positionIn(value)?.let { return SharedPlace.At(it, null) }
     }
+    // The map view of directions shows the whole route, and that of a search all the matches:
+    // its middle is somewhere between them, not the place. Such links are read for the place
+    // itself, or else left for its name to be searched.
+    if (stops != null) return rideEnd(link, stops)
+    SEARCHED.find(link)?.let { m -> return positionIn(decode(m.groupValues[1]))?.let { SharedPlace.At(it, null) } }
     MAP_CENTRE.find(link)?.let { m -> point(m.groupValues[1], m.groupValues[2])?.let { return SharedPlace.At(it, nameInLink(link)) } }
     return null
 }
+
+/**
+ * The stops a Google Maps directions link names, start first, as in
+ * "/maps/dir/Home/Cafe+X/@12.95,77.62,13z/data=...". An empty one is the
+ * rider's own position. Null when [link] isn't a directions link.
+ */
+private fun directionStops(link: String): List<String>? {
+    val start = link.indexOf(DIRECTIONS_PATH, ignoreCase = true)
+    if (start < 0) return null
+    val rest = link.substring(start + DIRECTIONS_PATH.length)
+    val end = listOf(rest.indexOf('@'), rest.indexOf('?'), rest.indexOf('#'), rest.indexOf("/data="))
+        .filter { it >= 0 }
+        .minOrNull() ?: rest.length
+    // Google writes the rider's own position as '' as well as leaving the stop empty.
+    return rest.substring(0, end).removeSuffix("/").split('/').map { decode(it).trim().trim('\'', '"').trim() }
+}
+
+/** Where a directions link ends: its last stop, when that is a position or the link says where it is. */
+private fun rideEnd(link: String, stops: List<String>): SharedPlace.At? {
+    val last = stops.last()
+    if (last.isEmpty()) return null
+    positionIn(last)?.let { return SharedPlace.At(it, null) }
+    // The data part holds "!1d<lon>!2d<lat>" for each stop Google knows the position of, in order.
+    // When some stop has none, there is no telling which, so the place is searched by name instead.
+    val known = ROUTE_STOP.findAll(link).toList()
+    if (known.isEmpty() || known.size < stops.count { it.isNotEmpty() }) return null
+    val m = known.last()
+    return point(m.groupValues[2], m.groupValues[1])?.let { SharedPlace.At(it, nameInLink(link)) }
+}
+
+/** The position [text] is, when it is nothing but one (with perhaps a name in brackets after it). */
+private fun positionIn(text: String): GeoPoint? =
+    POSITION_TEXT.find(text)?.let { m -> point(m.groupValues[1], m.groupValues[2]) }
 
 /**
  * "geo:lat,lon", "geo:lat,lon?q=name" and "geo:0,0?q=lat,lon(name)". A text
@@ -74,20 +134,24 @@ private fun readGeo(link: String): SharedPlace.At? {
     val query = parametersOf(link)["q"]
     if (query != null) {
         val label = query.substringAfter('(', "").substringBeforeLast(')').trim().takeIf { it.isNotEmpty() }
-        NUMBERS.find(query)?.let { m -> point(m.groupValues[1], m.groupValues[2])?.let { return SharedPlace.At(it, label) } }
+        positionIn(query)?.let { return SharedPlace.At(it, label) }
     }
     val m = NUMBERS.find(body.substringBefore('?').substringBefore(';')) ?: return null
     val spot = point(m.groupValues[1], m.groupValues[2]) ?: return null
-    return SharedPlace.At(spot, query?.trim()?.takeIf { it.isNotEmpty() && NUMBERS.find(it) == null })
+    return SharedPlace.At(spot, query?.trim()?.takeIf { it.isNotEmpty() && POSITION_TEXT.find(it) == null })
 }
 
-/** A place name or address a link carries in place of a position: "/maps/place/<name>/", "q=<address>". */
+/**
+ * A place name or address a link carries in place of a position: "/maps/place/<name>/",
+ * the last stop of "/maps/dir/.../<name>/", "q=<address>".
+ */
 internal fun nameInLink(link: String): String? {
-    val path = Regex("""/maps/(?:place|search)/([^/@?#]+)""").find(link)?.groupValues?.get(1)?.let(::decode)
+    val path = Regex("""/maps/(?:place|search)/([^/@?#]+)""", RegexOption.IGNORE_CASE).find(link)?.groupValues?.get(1)?.let(::decode)
+        ?: directionStops(link)?.last()
     val query = parametersOf(link).let { p -> p["q"] ?: p["query"] ?: p["destination"] ?: p["daddr"] }
     return listOfNotNull(path, query)
         .map { it.trim() }
-        .firstOrNull { it.length >= 2 && NUMBERS.find(it) == null }
+        .firstOrNull { it.length >= 2 && POSITION_TEXT.find(it) == null }
         ?.take(100)
 }
 

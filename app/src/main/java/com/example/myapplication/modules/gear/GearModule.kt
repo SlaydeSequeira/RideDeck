@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -51,11 +52,13 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.myapplication.core.RideServices
 import com.example.myapplication.core.UnitSystem
+import com.example.myapplication.core.parseDecimal
 import com.example.myapplication.modules.FitText
 import com.example.myapplication.modules.ModuleLabel
 import com.example.myapplication.modules.ModuleMessage
@@ -84,9 +87,20 @@ private val GEAR_LARGE_FROM_WIDTH = 230.dp
 
 /**
  * Narrower than this (a tile two cells wide) the words beside the gear take their short
- * forms; the long ones would squeeze the gear off the tile.
+ * forms; the long ones would squeeze the gear off the tile. This is at the phone's normal font
+ * size; a larger one moves it up by as much as the words grow.
  */
 private val GEAR_NARROW_BELOW = 165.dp
+
+/** The widest each long note beside the gear can be, measured to see whether they fit. */
+private val LONG_NOTES = listOf("Pull away in 1st", "Engine brake", "▼ 25% downhill")
+
+/** The size of the notes beside the gear; with a large font they may shrink down to [NOTE_MIN_SP]. */
+private const val NOTE_SP = 15
+private const val NOTE_MIN_SP = 10
+
+/** Between the notes beside the gear. */
+private val NOTE_GAP = 6.dp
 
 /** Asked inside the tile after a long stop. */
 private const val PRE_RIDE_QUESTION = "Riding solo or two-up?"
@@ -252,10 +266,28 @@ private fun AdviceTile(gear: GearService, profile: BikeProfile, twoUp: Boolean, 
                 }
             },
     ) {
+        // How much wider the long notes are at the phone's font size than at the normal one. The
+        // font size setting doesn't scale text evenly from Android 14 on, so they are measured.
+        val density = LocalDensity.current
+        val measurer = rememberTextMeasurer()
+        val noteStyle = gearNoteStyle(RideColors.OnSurface)
+        val (grown, atNormalFont) = remember(measurer, density, noteStyle) {
+            fun widest(at: Density) = LONG_NOTES.maxOf {
+                measurer.measure(it, noteStyle, maxLines = 1, softWrap = false, density = at).size.width
+            } / density.density
+            val now = widest(density)
+            val normal = widest(Density(density.density, 1f))
+            (now - normal).coerceAtLeast(0f).dp to normal.dp
+        }
+        // The long notes only where they leave the gear the room it has with them at the normal font size.
+        val narrow = maxWidth < GEAR_NARROW_BELOW + grown
+        // However large the font, the notes never take more than that room, or half the row where that is more.
+        val row = maxWidth - 32.dp
+        val notesMax = maxOf(row * 0.5f, row - (GEAR_NARROW_BELOW - 32.dp - atNormalFont)).coerceAtLeast(0.dp)
         when {
             maxHeight < GEAR_ROW_FROM -> GearStrip(view)
-            maxHeight >= GEAR_LARGE_FROM_HEIGHT && maxWidth >= GEAR_LARGE_FROM_WIDTH -> GearPanel(view, large = true, narrow = false)
-            else -> GearPanel(view, large = false, narrow = maxWidth < GEAR_NARROW_BELOW)
+            maxHeight >= GEAR_LARGE_FROM_HEIGHT && maxWidth >= GEAR_LARGE_FROM_WIDTH -> GearPanel(view, large = true, narrow = narrow, notesMax = notesMax)
+            else -> GearPanel(view, large = false, narrow = narrow, notesMax = notesMax)
         }
     }
 }
@@ -300,38 +332,32 @@ private fun slopeText(percent: Int): String = if (percent > 0) "▲ $percent%" e
  * moves up into the caption row.
  */
 @Composable
-private fun GearPanel(view: GearView, large: Boolean, narrow: Boolean) {
+private fun GearPanel(view: GearView, large: Boolean, narrow: Boolean, notesMax: Dp) {
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             ModuleLabel("Gear", Modifier.weight(1f))
             when {
                 view.status != null -> ModuleLabel(view.status, color = RideColors.Warn)
-                large && view.source != null -> ModuleLabel(view.source)
                 // As the one-row strip says it. Beside the gear "Pull away in 1st" needs 60 dp even on two
                 // lines, more with a larger font: on a phone 360 dp wide it crowded out the gear and its total.
+                // Ahead of the slope's source, which a large tile only gives up for this with a large font.
                 narrow && view.stopped && view.advised != null -> ModuleLabel("Stopped")
+                large && view.source != null -> ModuleLabel(view.source)
             }
         }
         Row(Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             GearDigit(view, Modifier.weight(1f).fillMaxHeight().padding(vertical = 2.dp), totalSize = if (large) 20 else 15)
             Spacer(Modifier.width(8.dp))
-            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                when {
-                    view.stopped -> {
-                        // Without a position the bike may be anywhere, a tunnel at speed too: only the load is said.
-                        if (view.advised != null && !narrow) GearNote("Pull away in 1st", RideColors.OnSurface)
-                        // Narrow, the answer pills' short "2 up": "Two-up" leaves too little for the gear's total.
-                        GearNote(if (!view.twoUp) "Solo" else if (narrow) "2 up" else "Two-up", RideColors.Muted)
-                    }
-                    else -> {
-                        if (view.engineBrake) GearNote(if (narrow) "Engine\nbrake" else "Engine brake", RideColors.Warn)
-                        // Narrow, the arrow alone says which way, and engine braking already says downhill.
-                        if (view.slopePercent != null && !(narrow && view.engineBrake)) {
-                            val way = if (narrow) "" else if (view.slopePercent > 0) " uphill" else " downhill"
-                            GearNote(slopeText(view.slopePercent) + way, RideColors.OnSurface)
-                        }
-                        if (view.twoUp) GearNote(if (narrow) "2 up" else "Two-up", RideColors.Muted)
-                    }
+            val notes = gearNotes(view, narrow)
+            BoxWithConstraints(Modifier.widthIn(max = notesMax)) {
+                // Two rows high, with a large font or a tall status bar, three notes don't fit beside the
+                // gear: the last ones go whole rather than show cut in half. The passenger goes first; it
+                // is still said aloud, and shown on the bike's line of a large tile.
+                val line = with(LocalDensity.current) { NOTE_SP.sp.toDp() } * 1.2f
+                var count = notes.size
+                while (count > 1 && line * notes.take(count).sumOf { it.lines } + NOTE_GAP * (count - 1) > maxHeight) count--
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(NOTE_GAP)) {
+                    for (note in notes.take(count)) GearNote(note.text, note.color)
                 }
             }
         }
@@ -350,18 +376,52 @@ private fun GearPanel(view: GearView, large: Boolean, narrow: Boolean) {
     }
 }
 
-/** One note beside the gear; a short one may take two lines, at its own line breaks only. */
+private class GearNoteLine(val text: String, val color: Color) {
+    val lines: Int get() = text.count { it == '\n' } + 1
+}
+
+/** The notes beside the gear, the one that matters most first. */
+private fun gearNotes(view: GearView, narrow: Boolean): List<GearNoteLine> = buildList {
+    if (view.stopped) {
+        // Without a position the bike may be anywhere, a tunnel at speed too: only the load is said.
+        if (view.advised != null && !narrow) add(GearNoteLine("Pull away in 1st", RideColors.OnSurface))
+        // Narrow, the answer pills' short "2 up": "Two-up" leaves too little for the gear's total.
+        add(GearNoteLine(if (!view.twoUp) "Solo" else if (narrow) "2 up" else "Two-up", RideColors.Muted))
+    } else {
+        if (view.engineBrake) add(GearNoteLine(if (narrow) "Engine\nbrake" else "Engine brake", RideColors.Warn))
+        // Narrow, the arrow alone says which way, and engine braking already says downhill.
+        if (view.slopePercent != null && !(narrow && view.engineBrake)) {
+            val way = if (narrow) "" else if (view.slopePercent > 0) " uphill" else " downhill"
+            add(GearNoteLine(slopeText(view.slopePercent) + way, RideColors.OnSurface))
+        }
+        if (view.twoUp) add(GearNoteLine(if (narrow) "2 up" else "Two-up", RideColors.Muted))
+    }
+}
+
 @Composable
-private fun GearNote(text: String, color: Color) {
-    Text(
-        text = text,
+private fun gearNoteStyle(color: Color): TextStyle = LocalTextStyle.current.merge(
+    TextStyle(
         color = color,
-        fontSize = 15.sp,
+        fontSize = NOTE_SP.sp,
         fontFamily = RideFonts.Display,
         fontWeight = FontWeight.SemiBold,
         textAlign = TextAlign.End,
+    ),
+)
+
+/**
+ * One note beside the gear; a short one may take two lines, at its own line breaks only. Where
+ * even the short words are too wide for their room (a very large font) they shrink rather than
+ * take the gear's.
+ */
+@Composable
+private fun GearNote(text: String, color: Color) {
+    BasicText(
+        text = text,
+        style = gearNoteStyle(color),
         maxLines = 2,
         softWrap = false,
+        autoSize = TextAutoSize.StepBased(minFontSize = NOTE_MIN_SP.sp, maxFontSize = NOTE_SP.sp, stepSize = 1.sp),
     )
 }
 
@@ -605,7 +665,7 @@ private fun BikeSetupDialog(
     val metric = units == UnitSystem.METRIC
     val unit = if (metric) "kg" else "lb"
     fun shown(kg: Double): String = (if (metric) kg else kg * LB_PER_KG).roundToInt().toString()
-    fun kilos(text: String): Double? = text.trim().replace(',', '.').toDoubleOrNull()?.let { if (metric) it else it / LB_PER_KG }
+    fun kilos(text: String): Double? = parseDecimal(text)?.let { if (metric) it else it / LB_PER_KG }
 
     var ccText by remember { mutableStateOf(initial?.cc?.toString().orEmpty()) }
     var gears by remember { mutableIntStateOf(initial?.gears ?: 5) }

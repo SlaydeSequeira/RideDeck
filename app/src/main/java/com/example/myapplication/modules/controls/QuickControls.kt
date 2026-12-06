@@ -63,6 +63,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -76,6 +78,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
@@ -114,6 +117,15 @@ private val CONTROLS_WIDE_FROM = 340.dp
 /** From this width a tall tile's status row has room for the headset's details and the phone's heat. */
 private val CONTROLS_DETAIL_FROM = 160.dp
 
+/** Between the headset chip, the heat and the lock in the status row. */
+private val STATUS_GAP = 6.dp
+
+/** The headset chip keeps at least this much room beside the heat badge: its sign and a word or two. */
+private val ROUTE_CHIP_MIN = 48.dp
+
+/** Room enough for the chip with a warm phone's temperature stacked under its sign. */
+private val ROUTE_CHIP_STACKED_MIN = 36.dp
+
 /** Battery temperatures from which the phone counts as warm, then hot: past this it slows down and stops charging. */
 private const val PHONE_WARM_C = 40f
 private const val PHONE_HOT_C = 45f
@@ -133,9 +145,10 @@ fun QuickControlsModule(services: RideServices, modifier: Modifier = Modifier) {
     val volume = rememberMediaVolume()
     val route = rememberAudioRoute()
     val heat = rememberPhoneHeat()
-    // Read again when the phone's language or region changes.
-    val fahrenheit = remember(LocalConfiguration.current) { prefersFahrenheit() }
     val context = LocalContext.current
+    // Read again when the phone's language or region changes. Not from the language alone:
+    // phones all over the world are left on English (United States).
+    val fahrenheit = remember(LocalConfiguration.current, context) { prefersFahrenheit(context) }
     val controls = Controls(
         light = light,
         volume = volume,
@@ -179,7 +192,8 @@ private fun ControlsStrip(c: Controls, width: Dp, height: Dp) {
     val room = width - 16.dp
     // Dimmer and brighter always show both: the narrowest tile, beside the settings button,
     // has less room than two full-sized buttons take, so there they shrink to fit.
-    val button = (height - 12.dp).coerceIn(36.dp, 48.dp).coerceAtMost((room - gap) / 2).coerceAtLeast(0.dp)
+    val tall = (height - 12.dp).coerceIn(36.dp, 48.dp)
+    val button = tall.coerceAtMost((room - gap) / 2).coerceAtLeast(0.dp)
     val fits = ((room + gap) / (button + gap)).toInt()
     val lock = fits >= 3
     val buttons = if (lock) 3 else 2
@@ -189,7 +203,9 @@ private fun ControlsStrip(c: Controls, width: Dp, height: Dp) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(gap, Alignment.CenterHorizontally),
     ) {
-        BrightnessRow(c, button, Modifier.width(button * 2 + gap), withReading = false)
+        // The capsule keeps the tile's height even where it is narrowed: its ends are no wider
+        // for being short, and a taller end is easier to hit and its sign easier to see.
+        BrightnessRow(c, tall, Modifier.width(minOf(room, tall * 2 + gap).coerceAtLeast(0.dp)), withReading = false)
         if (routeRoom >= 96.dp) RouteChip(c, Modifier.weight(1f), detail = false)
         if (lock) LockButton(c, button)
     }
@@ -306,18 +322,66 @@ private fun VolumeRow(c: Controls, height: Dp, modifier: Modifier = Modifier) {
     )
 }
 
+private enum class StatusSlot { LOCK, BADGE_WORDS, BADGE, CHIP }
+
+/**
+ * The headset chip, the phone's heat and the lock, laid out like a row but
+ * measured lock first: the heat never squeezes the rain lock, and its badge
+ * shows only where it leaves the chip [ROUTE_CHIP_MIN]. Where it doesn't, a
+ * warm phone's temperature moves into the chip, so the warning still shows.
+ */
 @Composable
 private fun StatusRow(c: Controls, button: Dp, detail: Boolean) {
-    Row(
-        Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        RouteChip(c, Modifier.weight(1f), detail)
-        val heat = c.heatC
-        // In a small tile the heat only shows once it matters.
-        if (heat != null && (detail || heat >= PHONE_WARM_C)) HeatBadge(heat, c.fahrenheit, words = detail)
-        LockButton(c, button)
+    val heat = c.heatC
+    val warm = heat != null && heat >= PHONE_WARM_C
+    // In a small tile the heat only shows once it matters.
+    val showHeat = heat != null && (detail || warm)
+    SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
+        val gap = STATUS_GAP.roundToPx()
+        val chipMin = ROUTE_CHIP_MIN.roundToPx()
+        val loose = Constraints(maxHeight = constraints.maxHeight)
+        val lock = subcompose(StatusSlot.LOCK) { LockButton(c, button) }.first()
+            .measure(Constraints(maxWidth = constraints.maxWidth, maxHeight = constraints.maxHeight))
+        val width = if (constraints.hasBoundedWidth) constraints.maxWidth else lock.width + gap + chipMin
+        val room = (width - lock.width - gap).coerceAtLeast(0)
+
+        var badge: Placeable? = null
+        var foldHeat = false
+        if (heat != null && showHeat) {
+            val fits = { p: Placeable -> p.width + gap + chipMin <= room }
+            val wordy = if (detail) {
+                subcompose(StatusSlot.BADGE_WORDS) { HeatBadge(heat, c.fahrenheit, words = true) }.first()
+                    .measure(loose).takeIf { fits(it) }
+            } else {
+                null
+            }
+            val plain = if (wordy == null) {
+                subcompose(StatusSlot.BADGE) { HeatBadge(heat, c.fahrenheit, words = false) }.first().measure(loose)
+            } else {
+                null
+            }
+            badge = wordy ?: plain?.takeIf { fits(it) }
+            if (badge == null && warm) {
+                foldHeat = room >= (if (detail) chipMin else ROUTE_CHIP_STACKED_MIN.roundToPx())
+                // Too narrow even for that: the badge alone beside the lock, the more urgent of the two.
+                if (!foldHeat) badge = plain?.takeIf { it.width <= room }
+            }
+        }
+
+        val shownBadge = badge
+        val chipWidth = if (shownBadge != null) (room - shownBadge.width - gap).coerceAtLeast(0) else room
+        val chipHeat = if (foldHeat) heat else null
+        val chip = subcompose(StatusSlot.CHIP) { RouteChip(c, Modifier, detail, heatC = chipHeat) }.first()
+            .measure(Constraints(minWidth = chipWidth, maxWidth = chipWidth, maxHeight = constraints.maxHeight))
+
+        val rowHeight = maxOf(lock.height, chip.height, shownBadge?.height ?: 0)
+            .coerceIn(constraints.minHeight, constraints.maxHeight)
+        layout(width, rowHeight) {
+            chip.placeRelative(0, (rowHeight - chip.height) / 2)
+            // Against the lock, as in a row.
+            shownBadge?.let { it.placeRelative(room - it.width, (rowHeight - it.height) / 2) }
+            lock.placeRelative(width - lock.width, (rowHeight - lock.height) / 2)
+        }
     }
 }
 
@@ -368,16 +432,40 @@ private fun ControlButton(
     }
 }
 
-/** Where the sound goes, with what a tap on it does. */
+/**
+ * Where the sound goes, with what a tap on it does. With [heatC], the status
+ * row had no room for the heat badge, so a warm phone's temperature shows here.
+ */
 @Composable
-private fun RouteChip(c: Controls, modifier: Modifier, detail: Boolean) {
+private fun RouteChip(c: Controls, modifier: Modifier, detail: Boolean, heatC: Float? = null) {
     val look = routeLook(c.route)
+    val chip = modifier
+        .clip(RoundedCornerShape(14.dp))
+        .clickable(role = Role.Button, onClickLabel = look.action, onClick = c.onRoute)
+        .semantics(mergeDescendants = true) {}
+    if (heatC != null && !detail) {
+        // Too narrow for the sign and a word side by side: the temperature goes under the sign.
+        Column(
+            chip.padding(horizontal = 4.dp, vertical = 2.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            GlyphIcon(look.glyph, look.color, Modifier.size(18.dp).semantics { contentDescription = look.short })
+            Text(
+                text = "${temperatureIn(heatC.toDouble(), c.fahrenheit).value}°",
+                modifier = Modifier.semantics { contentDescription = heatSpoken(heatC, c.fahrenheit) },
+                color = heatColor(heatC),
+                autoSize = TextAutoSize.StepBased(minFontSize = 9.sp, maxFontSize = 13.sp, stepSize = 1.sp),
+                fontFamily = RideFonts.Display,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        return
+    }
     Row(
-        modifier
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(role = Role.Button, onClickLabel = look.action, onClick = c.onRoute)
-            .semantics(mergeDescendants = true) {}
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+        chip.padding(horizontal = 6.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         GlyphIcon(look.glyph, look.color, Modifier.size(20.dp))
@@ -391,7 +479,18 @@ private fun RouteChip(c: Controls, modifier: Modifier, detail: Boolean) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (detail) {
+            if (detail && heatC != null) {
+                // The temperature first, so it is what's left when the line is cut short.
+                Text(
+                    text = "${temperatureIn(heatC.toDouble(), c.fahrenheit).value}° · Phone ${heatState(heatC).orEmpty()}",
+                    modifier = Modifier.semantics { contentDescription = heatSpoken(heatC, c.fahrenheit) },
+                    color = heatColor(heatC),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else if (detail) {
                 Text(
                     text = look.detail,
                     color = if (look.color == RideColors.Warn) RideColors.Warn else RideColors.Muted,
@@ -404,23 +503,30 @@ private fun RouteChip(c: Controls, modifier: Modifier, detail: Boolean) {
     }
 }
 
+private fun heatColor(celsius: Float): Color = when {
+    celsius >= PHONE_HOT_C -> RideColors.Danger
+    celsius >= PHONE_WARM_C -> RideColors.Warn
+    else -> RideColors.Muted
+}
+
+private fun heatState(celsius: Float): String? = when {
+    celsius >= PHONE_HOT_C -> "hot"
+    celsius >= PHONE_WARM_C -> "warm"
+    else -> null
+}
+
+private fun heatSpoken(celsius: Float, fahrenheit: Boolean): String {
+    val reading = temperatureIn(celsius.toDouble(), fahrenheit)
+    return "Phone at ${reading.value} ${reading.unit}" + (heatState(celsius)?.let { ", $it" } ?: "")
+}
+
 @Composable
 private fun HeatBadge(celsius: Float, fahrenheit: Boolean, words: Boolean) {
-    val color = when {
-        celsius >= PHONE_HOT_C -> RideColors.Danger
-        celsius >= PHONE_WARM_C -> RideColors.Warn
-        else -> RideColors.Muted
-    }
+    val color = heatColor(celsius)
     val reading = temperatureIn(celsius.toDouble(), fahrenheit)
-    val state = when {
-        celsius >= PHONE_HOT_C -> "hot"
-        celsius >= PHONE_WARM_C -> "warm"
-        else -> null
-    }
+    val state = heatState(celsius)
     Column(
-        Modifier.clearAndSetSemantics {
-            contentDescription = "Phone at ${reading.value} ${reading.unit}" + (state?.let { ", $it" } ?: "")
-        },
+        Modifier.clearAndSetSemantics { contentDescription = heatSpoken(celsius, fahrenheit) },
         horizontalAlignment = Alignment.End,
     ) {
         if (words) ModuleLabel(if (state != null) "Phone $state" else "Phone", color = color)

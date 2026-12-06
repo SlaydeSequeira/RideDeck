@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
@@ -95,6 +96,9 @@ fun CompassModule(services: RideServices, modifier: Modifier = Modifier) {
     SenseWhileStarted(sensor, onStart = sensor::start, onStop = sensor::stop)
 
     val fix by services.location.fix.collectAsStateWithLifecycle()
+    // Without a compass sensor the GPS course is the only heading, and Android gives no
+    // course without precise location, so the tile has to say when that is missing.
+    val ride = rideLocation(services)
     // Once a second, so that a GPS course which has stopped arriving is noticed.
     val clock by senseClock(1_000L)
 
@@ -122,7 +126,15 @@ fun CompassModule(services: RideServices, modifier: Modifier = Modifier) {
     BoxWithConstraints(modifier.fillMaxSize()) {
         val w = maxWidth
         val h = maxHeight
-        if (heading == null && !sensor.available) {
+        val noCompassFix = when (ride.signal) {
+            RideSignal.OFF -> "No compass in this phone. Your heading needs location." to "Allow"
+            RideSignal.SWITCHED_OFF -> "No compass in this phone. Your heading needs Location on." to "Turn on"
+            RideSignal.APPROXIMATE -> "No compass in this phone. Your heading needs precise location." to "Allow"
+            else -> null
+        }
+        if (heading == null && !sensor.available && noCompassFix != null) {
+            ModuleMessage(noCompassFix.first, action = noCompassFix.second, onAction = ride.resolve)
+        } else if (heading == null && !sensor.available) {
             ModuleMessage("No compass in this phone. Your heading shows once you're riding.")
         } else {
             val dial = compassDialAngle(heading, slow = fromGps)
@@ -178,7 +190,9 @@ private fun CompassCompact(cardinal: String, degrees: String, source: String, so
     ) {
         FitText(cardinal, Modifier.weight(1f).fillMaxHeight(), alignment = Alignment.CenterStart)
         Column(horizontalAlignment = Alignment.End) {
-            CompassDegrees(degrees, 18.sp)
+            // Weighted so the label is measured first: on a short tile the degrees shrink
+            // instead of squeezing out the source, the only calibrate warning here.
+            CompassDegrees(degrees, 18.sp, Modifier.weight(1f, fill = false))
             if (source.isNotEmpty()) ModuleLabel(source, color = sourceColor)
         }
     }
@@ -194,7 +208,8 @@ private fun CompassStrip(cardinal: String, degrees: String, source: String, sour
     ) {
         FitText(cardinal, Modifier.width(54.dp).fillMaxHeight(), alignment = Alignment.CenterStart)
         Column {
-            CompassDegrees(degrees, 18.sp)
+            // As in CompassCompact: the label keeps its room, the degrees take what is left.
+            CompassDegrees(degrees, 18.sp, Modifier.weight(1f, fill = false))
             if (source.isNotEmpty()) ModuleLabel(source, color = sourceColor)
         }
         CompassTape(dial, Modifier.weight(1f).fillMaxHeight())
@@ -227,27 +242,28 @@ private fun CompassWide(
 }
 
 /**
- * Where the heading comes from, under the reading. "Magnetic" becomes "Mag"
- * when the column is too narrow for the whole word, rather than being cut off.
+ * Where the heading comes from, under the reading. "Magnetic" and "Calibrate"
+ * become "Mag" when the column is too narrow for the whole word, rather than
+ * being cut off.
  */
 @Composable
 private fun CompassSource(source: String, color: Color) {
     if (source.isEmpty()) return
+    // The word is measured as ModuleLabel draws it, because its width grows with the phone's
+    // font size setting, and on Android 14 and later not in step with any size in dp.
+    val measurer = rememberTextMeasurer()
+    val style = LocalTextStyle.current.merge(
+        TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, fontFamily = RideFonts.Display, letterSpacing = 1.2.sp),
+    )
     BoxWithConstraints {
-        val needs = when (source) {
-            "Magnetic" -> SOURCE_FULL_WORD_FROM
-            "Calibrate" -> CALIBRATE_FULL_WORD_FROM
-            else -> 0.dp
+        val room = constraints.maxWidth
+        val shortens = source == "Magnetic" || source == "Calibrate"
+        val fits = remember(source, style, measurer, room) {
+            !shortens || measurer.measure(source.uppercase(), style, maxLines = 1, softWrap = false).size.width <= room
         }
-        ModuleLabel(if (maxWidth < needs) "Mag" else source, color = color)
+        ModuleLabel(if (fits) source else "Mag", color = color)
     }
 }
-
-/** About the width "MAGNETIC" needs at label size, with a little to spare. */
-private val SOURCE_FULL_WORD_FROM = 62.dp
-
-/** The same for "CALIBRATE". */
-private val CALIBRATE_FULL_WORD_FROM = 74.dp
 
 /** A square or tall tile: the dial fills it and the reading sits in the middle. */
 @Composable
@@ -292,10 +308,11 @@ private fun CompassRound(
 }
 
 @Composable
-private fun CompassDegrees(degrees: String, size: androidx.compose.ui.unit.TextUnit) {
+private fun CompassDegrees(degrees: String, size: androidx.compose.ui.unit.TextUnit, modifier: Modifier = Modifier) {
     if (degrees.isEmpty()) return
     Text(
         text = degrees,
+        modifier = modifier,
         color = RideColors.OnSurface,
         // Shrinks to fit instead of wrapping. In a narrow column with a large font size setting a
         // wrapped "200°" keeps only its first line, and the rider reads 20.
@@ -580,6 +597,9 @@ private class CompassSensor(context: Context) : SensorEventListener {
         }
         val values = event.values ?: return
         if (values.size < 3) return
+        // A sensor hub that is starting up or has just reset can send NaN or infinity. One such
+        // reading would leave the heading NaN for good and crash the tile when it is rounded.
+        for (i in 0 until minOf(4, values.size)) if (!values[i].isFinite()) return
         // Newer phones append extra numbers that some Android versions refuse to accept.
         val vector = if (values.size > 4) {
             System.arraycopy(values, 0, trimmed, 0, 4)
@@ -593,6 +613,7 @@ private class CompassSensor(context: Context) : SensorEventListener {
             return
         }
         val raw = facing() ?: return
+        if (!raw.isFinite()) return
 
         val seconds = if (lastEventNanos == 0L) 0f else ((event.timestamp - lastEventNanos) / 1e9f).coerceIn(0f, 0.5f)
         lastEventNanos = event.timestamp
@@ -604,7 +625,8 @@ private class CompassSensor(context: Context) : SensorEventListener {
             compassWrap(smoothed + angleDifference(smoothed.toDouble(), raw.toDouble()).toFloat() * blend)
         }
         val shown = heading
-        if (shown == null || abs(angleDifference(shown.toDouble(), smoothed.toDouble())) >= 0.4) heading = smoothed
+        // A NaN shown heading is never "near" anything, so it is replaced outright.
+        if (shown == null || !shown.isFinite() || abs(angleDifference(shown.toDouble(), smoothed.toDouble())) >= 0.4) heading = smoothed
 
         val poor = compassNeedsCalibrating(magneticAccuracy, if (values.size > 4) values[4] else -1f)
         if (poor != lowAccuracy) lowAccuracy = poor

@@ -139,10 +139,28 @@ internal object NavApi {
         typedCoordinates(query)?.let { return listOf(it) }
         if (near == null) return searchPhoton(query, null, nearby = false).map { it.place }
         return coroutineScope {
-            val close = async { searchPhoton(query, near, nearby = true) }
-            val known = async { searchPhoton(query, near, nearby = false) }
-            mergeResults(close.await(), known.await())
+            // Each request keeps its own failure. Thrown out of its async block, a refusal or
+            // timeout of one cancelled the other and threw away what it had already found.
+            val close = async { attempt { searchPhoton(query, near, nearby = true) } }
+            val known = async { attempt { searchPhoton(query, near, nearby = false) } }
+            val closeResult = close.await()
+            val knownResult = known.await()
+            if (closeResult.isFailure && knownResult.isFailure) {
+                val errors = listOfNotNull(closeResult.exceptionOrNull(), knownResult.exceptionOrNull())
+                // "Busy" tells the rider more than a timeout does.
+                throw errors.firstOrNull { it is SearchRefused } ?: errors.first()
+            }
+            mergeResults(closeResult.getOrDefault(emptyList()), knownResult.getOrDefault(emptyList()))
         }
+    }
+
+    /** Runs [block], keeping a failure as a result. Cancellation still goes through. */
+    private inline fun <T> attempt(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     /** Nearby matches first; a town or region that is the best known match goes above them. */

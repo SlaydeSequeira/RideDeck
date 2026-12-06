@@ -33,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -174,6 +175,24 @@ fun MapPane(
     statusBarScrim: Boolean = true,
     searchButton: Boolean = true,
 ) {
+    // MapLibre fixes the map's pixel scale when the view is built and never looks again, while
+    // the activity lives through a change of display size or screen density. Such a change
+    // builds the whole pane anew, so the map, marker and route are drawn at the new scale like
+    // the rest of the screen. Only the whole pane will do: a new view alone would never be put
+    // on screen, and the old one would be shut down while still showing.
+    key(LocalDensity.current.density) {
+        MapPaneContent(services, controlInsets, modifier, statusBarScrim, searchButton)
+    }
+}
+
+@Composable
+private fun MapPaneContent(
+    services: RideServices,
+    controlInsets: WindowInsets,
+    modifier: Modifier,
+    statusBarScrim: Boolean,
+    searchButton: Boolean,
+) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val settings = services.settings
@@ -182,6 +201,8 @@ fun MapPane(
 
     val hasPermission by services.location.permissionGranted.collectAsStateWithLifecycle()
     val locationOn by services.location.locationOn.collectAsStateWithLifecycle()
+    val precise by services.location.precise.collectAsStateWithLifecycle()
+    val simulating by services.location.simulating.collectAsStateWithLifecycle()
     // Only "is there a position at all", so the map isn't redrawn by Compose for every reading.
     // Starts from the position already known, so the map doesn't flash "no position" for a frame.
     val fixes = remember(services) {
@@ -411,24 +432,45 @@ fun MapPane(
                     )
                 } else {
                     MapPill(
-                        label = if (small) "Turn on location" else "Location is off · Turn on",
+                        labels = if (small) {
+                            listOf("Turn on location", "Turn on GPS")
+                        } else {
+                            listOf("Location is off · Turn on", "Turn on location", "Turn on GPS")
+                        },
                         glyph = Glyph.Pin,
                         container = RideColors.Accent,
                         content = Color.Black,
                         small = small,
+                        room = topRoom,
                         onClick = { context.openLocationSettings() },
                     )
                 }
             }
+            // Allowed only an approximate location (Android 12 and later), the map follows a spot
+            // a kilometre or more off under a ring that covers the whole tile. Say so, and ask for
+            // the precise one: Android's own prompt, or the app's settings once it stops asking.
+            if (hasPermission && locationOn && !precise && !simulating) {
+                MapPill(
+                    labels = listOf("Use precise location", "Precise location", "Precise GPS"),
+                    glyph = Glyph.Pin,
+                    container = RideColors.Accent,
+                    content = Color.Black,
+                    small = small,
+                    room = topRoom,
+                    onClick = askPermission,
+                )
+            }
             val pin = droppedPin
             if (pin != null) {
+                val closeSize = if (small) 44.dp else 52.dp
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     MapPill(
-                        label = if (small) "Go here" else "Navigate here",
+                        labels = if (small) listOf("Go here") else listOf("Navigate here", "Go here"),
                         glyph = Glyph.Flag,
                         container = RideColors.Accent,
                         content = Color.Black,
                         small = small,
+                        room = topRoom - closeSize - 8.dp,
                         onClick = {
                             services.navigation.navigateTo(pin)
                             droppedPin = null
@@ -436,7 +478,7 @@ fun MapPane(
                     )
                     RoundButton(
                         Glyph.Close, "Remove the pin", { droppedPin = null },
-                        size = if (small) 44.dp else 52.dp, container = controlColor,
+                        size = closeSize, container = controlColor,
                     )
                 }
             }
@@ -459,7 +501,8 @@ fun MapPane(
         val topEnd = if (small) insetStart + edge + topWidth else (maxWidth + insetStart - insetEnd + topWidth) / 2
         val meetsTop = topHeight > 0.dp && topEnd > maxWidth - insetEnd - edge - buttonSize
         val fitStacked = slots(if (meetsTop) freeHeight - topHeight - gap else freeHeight, buttonSize, gap)
-        val fitInRow = slots(freeWidth, buttonSize, gap)
+        // A row too low for the buttons would squash them into slivers a glove can't hit: none then.
+        val fitInRow = if (freeHeight >= buttonSize) slots(freeWidth, buttonSize, gap) else 0
         val stacked = fitStacked >= wanted.size || fitStacked >= fitInRow
         val room = if (stacked) fitStacked else fitInRow
         val keep = CONTROL_PRIORITY.filter { it in wanted }.take(room).toSet()
@@ -578,34 +621,54 @@ fun MapPane(
 private fun slots(space: Dp, size: Dp, gap: Dp): Int =
     if (space < size) 0 else ((space + gap) / (size + gap)).toInt()
 
-/** A rounded button with an icon and a word or two, for actions shown over the map. */
+/**
+ * A rounded button with an icon and a word or two, for actions shown over the map.
+ * [labels] run from fullest to shortest: the first that fits in [room] shows. Left to
+ * wrap, a label that didn't fit would lose its last words without a trace ("Turn on"),
+ * so if even the shortest doesn't fit it is cut off with "…" instead.
+ */
 @Composable
 private fun MapPill(
-    label: String,
+    labels: List<String>,
     glyph: Glyph,
     container: Color,
     content: Color,
     small: Boolean,
+    room: Dp,
     onClick: () -> Unit,
 ) {
     val height = if (small) 44.dp else 52.dp
+    val padding = if (small) 14.dp else 20.dp
+    val iconSize = if (small) 18.dp else 20.dp
+    val spacing = if (small) 8.dp else 10.dp
+    val style = LocalTextStyle.current.merge(
+        TextStyle(fontSize = if (small) 15.sp else 17.sp, fontWeight = FontWeight.SemiBold),
+    )
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val textRoom = room - padding * 2 - iconSize - spacing
+    val label = labels.firstOrNull { text ->
+        val width = measurer.measure(text, style, maxLines = 1, softWrap = false).size.width
+        with(density) { width.toDp() } <= textRoom
+    } ?: labels.last()
     Row(
         Modifier
             .height(height)
             .clip(RoundedCornerShape(height / 2))
             .background(container)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = if (small) 14.dp else 20.dp),
+            .padding(horizontal = padding),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        GlyphIcon(glyph, content, Modifier.size(if (small) 18.dp else 20.dp))
-        Spacer(Modifier.width(if (small) 8.dp else 10.dp))
+        GlyphIcon(glyph, content, Modifier.size(iconSize))
+        Spacer(Modifier.width(spacing))
         Text(
             label,
             color = content,
-            fontSize = if (small) 15.sp else 17.sp,
-            fontWeight = FontWeight.SemiBold,
+            style = style,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

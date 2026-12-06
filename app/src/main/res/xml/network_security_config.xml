@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   The phone's own trusted certificates, plus Let's Encrypt's two roots, which old phones
+   lack. Open-Meteo (weather and wind) has a Let's Encrypt certificate whose chain ends at
+   ISRG Root X1; Android trusts that root only from 7.1.1 on, so on 7.0 every weather
+   request failed. ISRG Root X2 is there for when the chain stops going through X1: Android
+   trusts it only from 14 on.
+
+   Both files are the self-signed roots, checked by SHA-256 fingerprint:
+     isrg_root_x1.pem 96:BC:EC:06:26:49:76:F3:74:60:77:9A:CF:28:C5:A7:CF:E8:A3:C0:AA:E1:1A:8F:FC:EE:05:C0:BD:DF:08:C6
+     isrg_root_x2.pem 69:72:9B:8E:15:A8:6E:FC:17:7A:57:AF:B7:17:1D:FC:64:AD:D2:8C:2F:CA:8C:F1:50:7E:34:45:3C:CB:14:70
+   Nothing else changes: certificates the user added are still not trusted, and plain
+   http stays off, as before.
+-->
+<network-security-config>
+    <base-config>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="@raw/isrg_root_x1" />
+            <certificates src="@raw/isrg_root_x2" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

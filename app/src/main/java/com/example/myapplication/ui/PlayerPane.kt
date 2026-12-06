@@ -78,6 +78,7 @@ import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -109,6 +110,13 @@ private val MESSAGE_ROW_TEXT_MIN = 12.sp
 /** A compact [PillButton]'s label and side padding, so a message can measure its button ahead. */
 private val PILL_COMPACT_TEXT = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
 private val PILL_COMPACT_PADDING = 18.dp
+
+/** The least a compact pill's sides narrow to, and its label's smallest size, where room runs short. */
+private val PILL_COMPACT_PADDING_MIN = 12.dp
+private val PILL_TEXT_MIN = 12.sp
+
+/** Narrower than this, a message's button takes its short label where it has one. */
+private val MESSAGE_SHORT_ACTION_BELOW = 140.dp
 
 /** The second colour of the music badge, after the app's blue. */
 private val BADGE_VIOLET = Color(0xFF8B5CFF)
@@ -249,7 +257,11 @@ fun PlayerPane(services: RideServices, modifier: Modifier = Modifier) {
                         value = true
                     }
                     if (stalled) {
-                        Message("Spotify isn't answering.", action = "Try again", onAction = services.connectSpotify)
+                        val context = LocalContext.current
+                        // Trying again repeats a call that some phones (MIUI, ColorOS and others) refuse
+                        // while Spotify isn't running. The rider opening it gets past that everywhere,
+                        // and coming back here connects by itself.
+                        Message("Spotify isn't answering.", action = "Open Spotify", onAction = { context.openSpotifyApp() })
                     } else {
                         Message("Connecting to Spotify…")
                     }
@@ -283,11 +295,19 @@ fun PlayerPane(services: RideServices, modifier: Modifier = Modifier) {
                     Message(
                         text = "Spotify needs your OK before this app can control it.",
                         action = "Allow in Spotify",
+                        shortAction = "Allow",
                         onAction = services.askSpotifyPermission,
                     )
 
                 is SpotifyStatus.Problem ->
-                    Message(status.message, status.detail, action = "Try again", onAction = services.connectSpotify)
+                    if (status.openSpotifyMayHelp) {
+                        // Spotify couldn't be reached at all: as for a stalled attempt, opening it is
+                        // what gets through, and coming back here tries again by itself.
+                        val context = LocalContext.current
+                        Message(status.message, status.detail, action = "Open Spotify", onAction = { context.openSpotifyApp() })
+                    } else {
+                        Message(status.message, status.detail, action = "Try again", onAction = services.connectSpotify)
+                    }
             }
         }
 
@@ -354,24 +374,24 @@ private fun NowPlayingLayout(
 @Composable
 private fun StripPlayer(info: TrackInfo, actions: PlayerActions, volumeLevel: Float?, width: Dp, height: Dp) {
     val inner = width - 24.dp
-    val play = (height - 16.dp).coerceIn(GLOVE_TARGET, 56.dp).coerceAtMost(inner)
-    val skip = (play * 0.86f).coerceAtLeast(GLOVE_TARGET)
-    // The narrowest rows drop "previous": skipping forward is what a rider reaches for.
+    val gap = 10.dp
+    val (play, skip) = stripButtons(inner, height, gap)
+    // The narrowest rows drop "previous".
     val withPrevious = width >= 340.dp
-    val withNext = width >= 220.dp
     val withCover = width >= 420.dp
     val cover = (height - 20.dp).coerceIn(36.dp, 64.dp)
     val withVolume = width >= STRIP_VOLUME_FROM
     val capsule = 176.dp
-    // On the smallest tiles (a corner on a small phone) the song's name would be a sliver: the play button stands alone.
-    val textRoom = inner - play - 10.dp -
-        (if (withPrevious) skip + 10.dp else 0.dp) - (if (withNext) skip + 10.dp else 0.dp) -
-        (if (withCover) cover + 10.dp else 0.dp) - (if (withVolume) capsule + 10.dp else 0.dp)
+    // The song's name goes before any button: on the smallest tiles (a minimum music tile, or a
+    // corner on a small phone) it would be a sliver, and the buttons stand alone.
+    val textRoom = inner - play - gap - skip - gap -
+        (if (withPrevious) skip + gap else 0.dp) -
+        (if (withCover) cover + gap else 0.dp) - (if (withVolume) capsule + gap else 0.dp)
     val withText = textRoom >= STRIP_TEXT_MIN
     Row(
         Modifier.fillMaxSize().padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = if (withText) Arrangement.spacedBy(10.dp) else Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+        horizontalArrangement = if (withText) Arrangement.spacedBy(gap) else Arrangement.spacedBy(gap, Alignment.CenterHorizontally),
     ) {
         if (withCover) Cover(info, cover)
         if (withText) {
@@ -381,11 +401,29 @@ private fun StripPlayer(info: TrackInfo, actions: PlayerActions, volumeLevel: Fl
                 onClick = actions.library, hint = true,
             )
         }
-        Transport(info, actions, play, skip, gap = 10.dp, withPrevious = withPrevious, withNext = withNext)
+        Transport(info, actions, play, skip, gap, withPrevious = withPrevious)
         if (withVolume) {
             VolumeCapsule(volumeLevel, actions.volume, info::glow, Modifier.width(capsule), height = (height - 24.dp).coerceIn(GLOVE_TARGET, 48.dp))
         }
     }
+}
+
+/**
+ * The play and next buttons' sizes in a one-row player [inner] wide and [height] high, [gap]
+ * apart. Play and next always show: skipping forward is what a rider reaches for. Where the two
+ * don't fit whole (a minimum tile beside the settings button) they give way down to a gloved
+ * finger's size, and below that shrink alike rather than one being squashed.
+ */
+internal fun stripButtons(inner: Dp, height: Dp, gap: Dp): Pair<Dp, Dp> {
+    val wantedPlay = (height - 16.dp).coerceIn(GLOVE_TARGET, 56.dp)
+    val wantedSkip = (wantedPlay * 0.86f).coerceAtLeast(GLOVE_TARGET)
+    val room = inner - gap
+    val play = when {
+        room >= wantedPlay + wantedSkip -> wantedPlay
+        room >= GLOVE_TARGET * 2 -> (room - GLOVE_TARGET).coerceAtMost(wantedPlay)
+        else -> (room / 2).coerceAtLeast(0.dp)
+    }
+    return play to (room - play).coerceIn(0.dp, wantedSkip)
 }
 
 /** Two rows, the song over its controls: for a wide, low tile like the one on the Rider dash. */
@@ -565,7 +603,6 @@ private fun Transport(
     gap: Dp,
     withPrevious: Boolean,
     modifier: Modifier = Modifier,
-    withNext: Boolean = true,
 ) {
     // Previous, play, next run left to right in every language, as on any music player: they
     // follow the music, not the writing, and their arrows point that way.
@@ -573,7 +610,7 @@ private fun Transport(
         Row(modifier, horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically) {
             if (withPrevious) SkipButton(info, actions, skip, forward = false)
             PlayButton(info, actions, play)
-            if (withNext) SkipButton(info, actions, skip, forward = true)
+            SkipButton(info, actions, skip, forward = true)
         }
     }
 }
@@ -1010,7 +1047,7 @@ fun PillButton(
             .clip(RoundedCornerShape(height / 2))
             .background(container)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = if (compact) PILL_COMPACT_PADDING else 24.dp),
+            .then(if (compact) Modifier.pillSides(PILL_COMPACT_PADDING, PILL_COMPACT_PADDING_MIN) else Modifier.padding(horizontal = 24.dp)),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1021,11 +1058,31 @@ fun PillButton(
         Text(
             label,
             color = content,
-            fontSize = if (compact) PILL_COMPACT_TEXT.fontSize else 18.sp,
+            // Smaller rather than cut off where the pill is short of room (a small tile, a large system font).
+            autoSize = TextAutoSize.StepBased(
+                minFontSize = PILL_TEXT_MIN,
+                maxFontSize = if (compact) PILL_COMPACT_TEXT.fontSize else 18.sp,
+            ),
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+/**
+ * Side padding of [full], narrowed towards [least] on a pill given little width (a minimum
+ * tile, or one beside the settings button), so the label keeps the room.
+ */
+private fun Modifier.pillSides(full: Dp, least: Dp): Modifier = layout { measurable, constraints ->
+    val side = if (constraints.hasBoundedWidth) {
+        (constraints.maxWidth / 8).coerceIn(least.roundToPx(), full.roundToPx())
+    } else {
+        full.roundToPx()
+    }
+    val placeable = measurable.measure(constraints.offset(horizontal = -side * 2))
+    layout(constraints.constrainWidth(placeable.width + side * 2), placeable.height) {
+        placeable.placeRelative(side, 0)
     }
 }
 
@@ -1040,6 +1097,7 @@ private fun Message(
     detail: String? = null,
     action: String? = null,
     onAction: () -> Unit = {},
+    shortAction: String? = null,
 ) {
     val measurer = rememberTextMeasurer()
     val style = LocalTextStyle.current
@@ -1099,6 +1157,8 @@ private fun Message(
         }
         val tight = maxHeight < 190.dp || maxWidth < 260.dp
         val badge = maxHeight >= MESSAGE_BADGE_FROM && maxWidth >= 260.dp
+        // A minimum tile (beside the settings button, say) has no room for a long label even shrunk.
+        val actionLabel = if (shortAction != null && maxWidth < MESSAGE_SHORT_ACTION_BELOW) shortAction else action
         Column(
             Modifier.fillMaxSize().padding(horizontal = if (tight) 10.dp else 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(if (tight) 8.dp else 10.dp, Alignment.CenterVertically),
@@ -1136,7 +1196,7 @@ private fun Message(
             }
             if (action != null) {
                 PillButton(
-                    action, null, onAction,
+                    actionLabel ?: action, null, onAction,
                     container = RideColors.Accent, content = Color.Black, height = if (tight) 44.dp else 56.dp,
                 )
             }

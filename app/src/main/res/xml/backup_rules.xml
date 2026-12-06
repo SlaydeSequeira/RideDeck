@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
    The same choice as data_extraction_rules.xml, for Android 11 and older, which read
-   this file instead: settings, layouts, recent destinations, camera and lean preferences.
+   this file instead: settings, layouts, recent destinations, camera and lean preferences,
+   the bike profile and fuel range.
 -->
 <full-backup-content>
         <include domain="sharedpref" path="ride.xml" />
@@ -9,4 +10,6 @@
         <include domain="sharedpref" path="ride_nav.xml" />
         <include domain="sharedpref" path="ride_camera.xml" />
         <include domain="sharedpref" path="ride_lean.xml" />
+        <include domain="sharedpref" path="ride_bike.xml" />
+        <include domain="sharedpref" path="ride_fuel.xml" />
 </full-backup-content>

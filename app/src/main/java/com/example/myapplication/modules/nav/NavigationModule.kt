@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,11 +41,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -90,6 +99,15 @@ private val BANNER_VOICE_FROM = 280.dp
 
 /** What a strip always keeps for the distance and the street, beside the arrow and the buttons. */
 private val BANNER_WORDS_MIN = 64.dp
+
+/** Narrower than this, a strip has no room for the big arrow beside the distance. */
+private val BANNER_ARROW_FROM = 190.dp
+
+/** Narrower than this, a strip that can't put its button under the words keeps no picture or text button beside them. */
+private val ONE_BUTTON_BESIDE_FROM = 280.dp
+
+/** What the words of a narrow strip keep beside two round buttons; with less, the main action gives way. */
+private val TIGHT_WORDS_MIN = 72.dp
 
 /** Narrower than this, words with two buttons beside them are left too little room to be read. */
 private val TWO_BUTTONS_BESIDE_FROM = 440.dp
@@ -265,9 +283,14 @@ private fun FindingView(services: RideServices, engine: NavigationEngine, shape:
         },
         subtitle = "to $name",
         twoButtons = blocked,
-        actions = {
+        actions = { room ->
             if (blocker != null) {
-                NavPill(if (granted && !locationOn) "Turn on" else "Allow", onClick = blocker.second)
+                val turnOn = granted && !locationOn
+                when (room) {
+                    ActionRoom.FULL -> NavPill(if (turnOn) "Turn on" else "Allow", onClick = blocker.second)
+                    ActionRoom.ROUND -> MainRoundButton(Glyph.Pin, if (turnOn) "Turn on location" else "Allow location", blocker.second)
+                    ActionRoom.CLOSE_ONLY -> Unit
+                }
             }
             RoundButton(Glyph.Close, "Cancel", engine::stopNavigation, size = 48.dp)
         },
@@ -291,7 +314,10 @@ private fun ArrivedView(engine: NavigationEngine, shape: TileShape, width: Dp, h
         },
         title = "You have arrived",
         subtitle = name.takeIf { it.isNotEmpty() && it != NavigationEngine.DROPPED_PIN },
-        actions = { NavPill("Done", onClick = engine::stopNavigation) },
+        actions = { room ->
+            if (room == ActionRoom.FULL) NavPill("Done", onClick = engine::stopNavigation)
+            else MainRoundButton(Glyph.Check, "Done", engine::stopNavigation)
+        },
     )
 }
 
@@ -312,11 +338,27 @@ private fun FailedView(engine: NavigationEngine, shape: TileShape, width: Dp, he
         title = current ?: message,
         subtitle = null,
         twoButtons = true,
-        actions = {
-            NavPill("Try again", onClick = engine::retry)
+        actions = { room ->
+            when (room) {
+                ActionRoom.FULL -> NavPill("Try again", onClick = engine::retry)
+                ActionRoom.ROUND -> RetryButton(engine::retry)
+                ActionRoom.CLOSE_ONLY -> Unit
+            }
             RoundButton(Glyph.Close, "Close", engine::stopNavigation, size = 48.dp)
         },
     )
+}
+
+/** How the buttons of a state that isn't live guidance are shown, for the room the words leave them. */
+private enum class ActionRoom {
+    /** As usual: the main action is a text button. */
+    FULL,
+
+    /** In a narrow strip: every button round. */
+    ROUND,
+
+    /** In a strip narrower still: only the round close button, so the words can be read. */
+    CLOSE_ONLY,
 }
 
 /**
@@ -335,7 +377,7 @@ private fun StatusLayout(
     title: String,
     subtitle: String?,
     twoButtons: Boolean = false,
-    actions: @Composable RowScope.() -> Unit,
+    actions: @Composable RowScope.(ActionRoom) -> Unit,
 ) {
     val pad = paddingFor(shape)
     // Lines of words grow with the phone's font size setting, so their room is worked out in sp.
@@ -352,6 +394,18 @@ private fun StatusLayout(
     val stacked = restacked || shape == TileShape.COMPACT || shape == TileShape.TALL
     // Above its buttons a low tile has room for one line: a second one would be shown cut in half.
     val roomy = !stacked || above >= bothLines
+    // A strip too low to put its buttons under the words (the 80 dp banner over a map tile, which can
+    // be under 160 dp wide) left the words nothing and squeezed Close out. Narrow, it drops the
+    // picture before the words and makes its text button round; narrower still, the main action gives
+    // way so that the words and Close both fit.
+    val tight = shape == TileShape.BANNER && !stacked &&
+        width < (if (twoButtons) TWO_BUTTONS_BESIDE_FROM else ONE_BUTTON_BESIDE_FROM)
+    val room = when {
+        !tight -> ActionRoom.FULL
+        // The padding at both ends, the gap after the words, and two 48 dp buttons 8 dp apart.
+        !twoButtons || width - pad * 2 - 12.dp - 104.dp >= TIGHT_WORDS_MIN -> ActionRoom.ROUND
+        else -> ActionRoom.CLOSE_ONLY
+    }
     val shownSubtitle = subtitle.takeIf { roomy }
     val text: @Composable (Modifier) -> Unit = { textModifier ->
         Column(textModifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -375,14 +429,13 @@ private fun StatusLayout(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            leading()
+            if (!tight) leading()
             text(Modifier.weight(1f))
             Row(
                 Modifier.align(if (shape == TileShape.BANNER) Alignment.CenterVertically else Alignment.Bottom),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                content = actions,
-            )
+            ) { actions(room) }
         }
     } else {
         Column(Modifier.fillMaxSize().padding(pad), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -399,7 +452,50 @@ private fun StatusLayout(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
-                content = actions,
+            ) { actions(room) }
+        }
+    }
+}
+
+/** The main action of a state as a round button, where a strip has no room for its text one. */
+@Composable
+private fun MainRoundButton(glyph: Glyph, description: String, onClick: () -> Unit) {
+    RoundButton(glyph, description, onClick, size = 48.dp, container = RideColors.Accent, content = Color.Black)
+}
+
+/** "Try again" as a round button: an arrow going round, as there is no such glyph among the app's own. */
+@Composable
+private fun RetryButton(onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .background(RideColors.Accent)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = "Try again" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(24.dp)) {
+            val s = size.minDimension
+            // Most of a circle, clockwise from the top right round to the top left...
+            drawArc(
+                color = Color.Black,
+                startAngle = -60f,
+                sweepAngle = 300f,
+                useCenter = false,
+                topLeft = Offset(0.18f * s, 0.18f * s),
+                size = Size(0.64f * s, 0.64f * s),
+                style = Stroke(width = 0.1f * s, cap = StrokeCap.Round),
+            )
+            // ...ending in a head that points on round, towards the gap.
+            drawPath(
+                Path().apply {
+                    moveTo(0.47f * s, 0.15f * s)
+                    lineTo(0.38f * s, 0.33f * s)
+                    lineTo(0.27f * s, 0.14f * s)
+                    close()
+                },
+                Color.Black,
             )
         }
     }
@@ -489,15 +585,25 @@ private fun BannerGuidance(engine: NavigationEngine, live: Guidance, view: Guida
     val buttons = if (withVoice) 108.dp else 54.dp // 44 dp each, with the gap before each
     // 34 dp: the padding at both ends and the gap after the arrow.
     val arrow = minOf(height - 20.dp, width - 34.dp - buttons - BANNER_WORDS_MIN).coerceIn(36.dp, 72.dp)
+    // Narrower still (a banner over a small map tile), even the smallest arrow left the distance
+    // about 7 dp. The arrow moves down beside the street name, small, and the distance gets its room.
+    val bigArrow = width >= BANNER_ARROW_FROM
     Row(
         Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Arrow(live.next, Modifier.size(arrow))
+        if (bigArrow) Arrow(live.next, Modifier.size(arrow))
         Column(Modifier.weight(1f).fillMaxHeight()) {
             DistanceReadout(view.distance, Modifier.weight(1f).fillMaxWidth(), unitSize = 16.sp)
-            Headline(view, fontSize = 15.sp)
+            if (bigArrow) {
+                Headline(view, fontSize = 15.sp)
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Arrow(live.next, Modifier.size(22.dp))
+                    Headline(view, fontSize = 15.sp)
+                }
+            }
         }
         if (withVoice) MuteButton(engine, 44.dp)
         EndButton(engine, 44.dp)
@@ -823,6 +929,8 @@ private fun EndButton(engine: NavigationEngine, size: Dp) {
         glyph = if (armed) Glyph.Check else Glyph.Close,
         description = if (armed) "Tap again to end the route" else "End route",
         onClick = { if (armed) engine.stopNavigation() else armed = true },
+        // Never squeezed by a narrow row: a 23 dp button is no target for a glove.
+        modifier = Modifier.requiredSize(size),
         size = size,
         container = container,
         content = if (armed) Color.Black else RideColors.Danger,
