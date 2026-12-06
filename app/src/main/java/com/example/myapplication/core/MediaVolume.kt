@@ -20,13 +20,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.roundToInt
 
 /**
  * The phone's media volume: what Spotify plays at, in a helmet headset or out
- * of the speaker. The buttons act as the phone's own volume keys do, so while
- * Spotify plays on another device through Spotify Connect, Android hands them
- * to Spotify, which turns that speaker up or down instead.
+ * of the speaker. Each tap moves it to the next tenth, the same on every phone:
+ * phones count volume in anything from 15 to 150 notches, and some move several
+ * notches per key press, so pressing the phone's own keys for us can't promise that.
  *
  * Get one with [rememberMediaVolume]. Use from the main thread.
  */
@@ -56,20 +59,18 @@ class MediaVolume internal constructor(private val audio: AudioManager?) {
     }
 
     /**
-     * Turns the music up or down by about one fifteenth. Returns false when the
-     * phone refused, which it does in Do Not Disturb and on fixed-volume devices.
+     * Turns the music up or down to the next tenth: 30, 40, 50 per cent. Returns
+     * false when the phone refused, which it does on fixed-volume devices.
      */
     fun step(up: Boolean): Boolean {
         val audio = audio ?: return false
         if (audio.isVolumeFixed) return false
         val before = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
         val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        // Phones with a fine scale (some have 30 or more steps) take several steps per tap.
-        val span = max - minVolume(audio)
-        val steps = if (span > FINE_SCALE_FROM) ceil(span / TAP_STEPS.toDouble()).toInt() else 1
-        val direction = if (up) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+        val target = nextVolumeIndex(before, minVolume(audio), max, up)
+        if (target == before) return true // already at the top or the bottom
         try {
-            repeat(steps) { audio.adjustSuggestedStreamVolume(direction, AudioManager.STREAM_MUSIC, 0) }
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
         } catch (_: SecurityException) {
             return false
         }
@@ -110,15 +111,33 @@ class MediaVolume internal constructor(private val audio: AudioManager?) {
     }
 
     private companion object {
-        /** About this many taps go from silent to full. */
-        const val TAP_STEPS = 15
-
-        /** Scales with more steps than this move several steps per tap. */
-        const val FINE_SCALE_FROM = 25
-
         /** How long a raise gets to show before it counts as held back at the safe level. */
         const val SAFE_VOLUME_CHECK_MS = 300L
     }
+}
+
+/** One tap moves the volume this many per cent... */
+private const val TAP_PERCENT = 10.0
+
+/** ...and never less than this, so a tap always makes a difference you can hear. */
+private const val MIN_TAP_PERCENT = 5.0
+
+/**
+ * The notch one tap moves the volume to, on a scale from [min] to [max]: the
+ * next round tenth up or down (40, 50, 60 per cent), skipping one that is
+ * barely a step away. On a coarse scale with no notch at that tenth, the
+ * nearest notch, and always at least one notch, unless already at the end.
+ */
+internal fun nextVolumeIndex(current: Int, min: Int, max: Int, up: Boolean): Int {
+    val span = max - min
+    if (span <= 0) return current
+    val percent = (current - min) * 100.0 / span
+    var mark = if (up) (floor(percent / TAP_PERCENT) + 1) * TAP_PERCENT else (ceil(percent / TAP_PERCENT) - 1) * TAP_PERCENT
+    if (abs(mark - percent) < MIN_TAP_PERCENT) mark += if (up) TAP_PERCENT else -TAP_PERCENT
+    var target = min + (mark.coerceIn(0.0, 100.0) / 100.0 * span).roundToInt()
+    if (up && target <= current) target = current + 1
+    if (!up && target >= current) target = current - 1
+    return target.coerceIn(min, max)
 }
 
 /**
