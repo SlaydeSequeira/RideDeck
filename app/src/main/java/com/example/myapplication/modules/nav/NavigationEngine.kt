@@ -171,6 +171,14 @@ internal class NavigationEngine(private val services: RideServices) : RouteSourc
         val full = NavApi.followLink(link.url) ?: return link.name?.let { SharedPlace.Named(it) } ?: SharedPlace.Unusable
         readLink(full)?.let { return if (it.label == null && link.name != null) it.copy(label = link.name) else it }
         val name = link.name ?: nameInLink(full)
+        // Google's place links have stopped carrying the position. The place's page has it
+        // when its preview is a map; when it is a photo, the page still gives the address,
+        // which finds the street even where the place itself isn't on OpenStreetMap.
+        if (isPlacePage(full)) {
+            val page = NavApi.placeOnPage(full)
+            page?.point?.let { return SharedPlace.At(it, name ?: page.name) }
+            page?.address?.let { return SharedPlace.Named(it) }
+        }
         return if (name != null) SharedPlace.Named(name) else SharedPlace.Unusable
     }
 

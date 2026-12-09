@@ -11,7 +11,10 @@ internal sealed interface SharedPlace {
     /** An exact spot, with its name when the share gave one. */
     data class At(val point: GeoPoint, val label: String?) : SharedPlace
 
-    /** A short Google Maps link, which only says where it leads once followed. [name] is from the text around it. */
+    /**
+     * A Google Maps link that only says where it leads once followed: a short link, or a
+     * place page whose address holds no position. [name] is from the text around it.
+     */
     data class ShortLink(val url: String, val name: String?) : SharedPlace
 
     /** No position, only a name or an address to search for. */
@@ -66,6 +69,8 @@ internal fun readSharedPlace(text: String): SharedPlace {
         .firstOrNull { it.length >= 2 }
         ?.take(100)
     links.firstOrNull { SHORT_LINK.containsMatchIn(it) }?.let { return SharedPlace.ShortLink(it, words) }
+    // A full link to a place page with no position in it: its page still says where.
+    links.firstOrNull { isPlacePage(it) }?.let { return SharedPlace.ShortLink(it, words ?: nameInLink(it)) }
     for (link in links) nameInLink(link)?.let { return SharedPlace.Named(it) }
     return if (words != null) SharedPlace.Named(words) else SharedPlace.Unusable
 }
@@ -173,4 +178,15 @@ private fun point(lat: String, lon: String): GeoPoint? {
     // 0,0 is what a link without a position says ("geo:0,0?q=..."), not a place anyone rides to.
     if (a !in -90.0..90.0 || b !in -180.0..180.0 || (a == 0.0 && b == 0.0)) return null
     return GeoPoint(a, b)
+}
+
+/**
+ * A Google Maps page about one place ("/maps/place/<name>/..." or "?q=<name>&ftid=..."),
+ * as opposed to a search or a route, whose link preview may pin something else.
+ */
+internal fun isPlacePage(link: String): Boolean {
+    if (!NavApi.isGoogleMaps(link)) return false
+    if (link.contains("/maps/place/", ignoreCase = true)) return true
+    val parameters = parametersOf(link)
+    return "ftid" in parameters || "cid" in parameters
 }

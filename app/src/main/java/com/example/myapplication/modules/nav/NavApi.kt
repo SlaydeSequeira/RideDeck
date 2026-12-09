@@ -59,6 +59,30 @@ internal object NavApi {
     private const val MAX_HOPS = 5
     private const val LINK_TIMEOUT_MS = 6_000
 
+    /**
+     * Google Maps place pages no longer carry the position in their address, only the
+     * place's name and Google's own id for it. The page's link preview (the map picture
+     * a chat app shows under a shared link) still marks the place, but Google only writes
+     * it into the page for chat apps it knows, so the page is asked for as one of them.
+     */
+    private const val PREVIEW_AGENT = "WhatsApp/2.24.1 A"
+
+    /** The preview is in the page's head: the first few kilobytes are plenty. */
+    private const val PREVIEW_BYTES = 32 * 1024
+
+    /**
+     * The place's pin in the preview's map picture: "markers=<lat>%2C<lon>". Not its
+     * "center=", which on a page that isn't about one place is where the phone's
+     * internet connection seems to be.
+     */
+    private val PREVIEW_MARKER = Regex("""markers=(-?\d{1,2}\.\d+)(?:%2C|,)(-?\d{1,3}\.\d+)""", RegexOption.IGNORE_CASE)
+
+    /** The page's title for link previews: "<name> · <address>". */
+    private val PREVIEW_TITLE = Regex("""<meta content="([^"]*)" property="og:title"""")
+
+    private fun unescapeHtml(text: String): String = text
+        .replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
     // Valhalla's numbering of instruction types.
     private const val TYPE_ROUNDABOUT_ENTER = 26
     private const val TYPE_ROUNDABOUT_EXIT = 27
@@ -228,6 +252,75 @@ internal object NavApi {
             current = target
         }
         current
+    }
+
+    /** What a Google Maps place page's link preview says: the pin, when it shows a map, and the place's name and address. */
+    internal data class PagePlace(val point: GeoPoint?, val name: String?, val address: String?)
+
+    /**
+     * Reads a Google Maps place page's link preview, or null when the page couldn't be
+     * had. Google shows either a little map with the place pinned or a photo of the place,
+     * so [PagePlace.point] is often missing; the title with the name and address is
+     * always there. Only Google's own address is asked; nothing about the rider is sent.
+     */
+    suspend fun placeOnPage(link: String): PagePlace? = withContext(Dispatchers.IO) {
+        if (!isGoogleMaps(link)) return@withContext null
+        // The tracking parameters a shared link picks up ("utm_source", "g_ep", ...) make
+        // Google shorten the address in the title to the town; the bare place page has it all.
+        val page = if (link.contains("/maps/place/", ignoreCase = true)) link.substringBefore('?') else link
+        runCatching {
+            val connection = URL(page).openConnection() as HttpURLConnection
+            try {
+                connection.instanceFollowRedirects = true
+                connection.connectTimeout = LINK_TIMEOUT_MS
+                connection.readTimeout = LINK_TIMEOUT_MS
+                connection.setRequestProperty("User-Agent", PREVIEW_AGENT)
+                connection.setRequestProperty("Accept-Language", "en")
+                if (connection.responseCode !in 200..299) return@runCatching null
+                val head = connection.inputStream.use { input ->
+                    val bytes = ByteArray(PREVIEW_BYTES)
+                    var read = 0
+                    while (read < bytes.size) {
+                        val n = input.read(bytes, read, bytes.size - read)
+                        if (n < 0) break
+                        read += n
+                    }
+                    String(bytes, 0, read, Charsets.UTF_8)
+                }
+                readPreview(head)
+            } finally {
+                connection.disconnect()
+            }
+        }.getOrNull()
+    }
+
+    /** The preview in a page's head; null when it isn't about one place. */
+    internal fun readPreview(page: String): PagePlace? {
+        val title = PREVIEW_TITLE.find(page)?.groupValues?.get(1)?.let(::unescapeHtml)?.trim()
+        val point = previewMarker(page)
+        // "Google Maps" is the title of a page that isn't about any one place.
+        if (point == null && (title == null || title == "Google Maps")) return null
+        val name = title?.substringBefore(" · ")?.trim()?.takeIf { it.isNotEmpty() && it != "Google Maps" }
+        val address = title?.substringAfter(" · ", "")?.trim()?.takeIf { it.length >= 3 }
+        return PagePlace(point, name, address)
+    }
+
+    /** The pin in a page's link preview; see [PREVIEW_MARKER]. */
+    internal fun previewMarker(page: String): GeoPoint? {
+        val m = PREVIEW_MARKER.find(page) ?: return null
+        val lat = m.groupValues[1].toDoubleOrNull() ?: return null
+        val lon = m.groupValues[2].toDoubleOrNull() ?: return null
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0 || (lat == 0.0 && lon == 0.0)) return null
+        return GeoPoint(lat, lon)
+    }
+
+    /** True for an https address of Google Maps itself, the only pages [placeOnPage] reads. */
+    internal fun isGoogleMaps(link: String): Boolean {
+        val url = runCatching { URL(link) }.getOrNull() ?: return false
+        if (!url.protocol.equals("https", ignoreCase = true)) return false
+        val host = url.host.lowercase(Locale.ROOT)
+        val google = Regex("""^(www\.|maps\.)?google\.[a-z.]{2,6}$""").matches(host)
+        return google && (host.startsWith("maps.") || url.path.startsWith("/maps"))
     }
 
     /**
